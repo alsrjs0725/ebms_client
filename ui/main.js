@@ -22,7 +22,7 @@ let preOpen = false;
 let personalOpen = false;
 /** 난이도표 곡 받기 창이 열려 있으면 진행 상태를 다시 읽는 타이머 */
 let tableTimer = null;
-const SEARCH_DELAY_MS = 200;
+const SEARCH_DELAY_MS = 60;
 /** 사전 다운로드 범위 창에서 쓰는 받을 용량(`pending_download`). 계산 중이면 "loading", 세지 못했으면 null */
 let prePending = null;
 /** 서버 카드에 보여 줄 받을 용량 { key, at, value } */

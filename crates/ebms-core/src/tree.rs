@@ -170,7 +170,12 @@ impl Tree {
     /// 사전 다운로드할 난이도표를 골랐으면 사전 청크를 받은 곡과 사용자가 고른 표의 곡만 보인다.
     /// 구동기가 곡 DB를 만들며 보이는 곡의 차트를 모두 읽어 해싱하므로, 쓰지 않을 곡은 빼서 그 시간을 줄인다.
     pub fn open(index: Arc<Index>) -> Result<Self> {
-        let mut folders = index.song_folders()?;
+        let folders = index.song_folders()?;
+        Self::open_with(index, folders)
+    }
+
+    /// [`Tree::open`]과 같지만 이미 읽은 `index.song_folders()`를 쓴다.
+    pub fn open_with(index: Arc<Index>, mut folders: Vec<(u32, String)>) -> Result<Self> {
         if index.pre_tables()?.is_some() {
             let mut keep = index.pre_song_ids()?;
             keep.extend(index.user_tables()?.into_iter().flat_map(|t| t.songs));
@@ -215,6 +220,8 @@ impl Tree {
         if let Some(t) = self.cache().get(song_id) {
             return Some(t);
         }
+        // 읽는 사이 `forget`이 오면 옛 내용일 수 있으니 넣지 않는다.
+        let epoch = self.cache().epoch;
         let loaded = (|| {
             let Some(song) = self.source.song(song_id)? else {
                 return Ok(None);
@@ -233,7 +240,10 @@ impl Tree {
         match loaded {
             Ok(Some(t)) => {
                 let t = Arc::new(t);
-                self.cache().insert(song_id, t.clone());
+                let mut cache = self.cache();
+                if cache.epoch == epoch {
+                    cache.insert(song_id, t.clone());
+                }
                 Some(t)
             }
             Ok(None) => None,
@@ -242,6 +252,15 @@ impl Tree {
                 None
             }
         }
+    }
+
+    /// 곡 하나의 파일 목록을 메모리에서 버린다. 다음에 볼 때 인덱스에서 다시 읽는다.
+    /// 개인 채보 연결처럼 곡 하나만 바뀔 때 트리 전체를 다시 만들지 않으려고 쓴다.
+    /// 개인 채보는 곡 파일 뒤에 붙으므로 기존 ino는 그대로다.
+    pub fn forget(&self, song_id: u32) {
+        let mut cache = self.cache();
+        cache.map.remove(&song_id);
+        cache.epoch += 1;
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, SongCache> {
@@ -405,6 +424,8 @@ impl Tree {
 struct SongCache {
     map: HashMap<u32, (Arc<SongTree>, u64)>,
     tick: u64,
+    /// [`Tree::forget`]마다 늘어난다
+    epoch: u64,
 }
 
 impl SongCache {
