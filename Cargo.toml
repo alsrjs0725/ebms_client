@@ -27,6 +27,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# gingerrush 패키지(7z, pixeldrain) 풀기. 쓰기·암호는 필요 없고, bzip2는 라이선스(bzip2-1.0.6)가 about.toml에 없어 뺀다(못 풀면 서버에서 받음).
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["ppmd", "deflate"] }
 sha2 = "0.11"
 tempfile = "3"
 thiserror = "2"

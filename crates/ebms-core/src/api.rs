@@ -212,6 +212,23 @@ pub struct ChunkSizes {
     pub asset: BTreeMap<u32, ChunkSize>,
 }
 
+/// `/api/play/song/{id}/source`가 알려준 pixeldrain 패키지 하나.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PixeldrainPackage {
+    pub name: String,
+    pub size: u64,
+    pub url: String,
+}
+
+/// 곡 zip을 어디서 받을지(`HEAD /api/play/song/{id}/source`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaySource {
+    /// 캐싱 프록시(VM)에 곡 zip이 있음. 서버 API로 받으면 프록시 캐시에서 나간다.
+    pub cached: bool,
+    /// 곡 차트와 많이 겹치는 순
+    pub pixeldrain: Vec<PixeldrainPackage>,
+}
+
 /// 서버 HTTP API 클라이언트. 세션키가 있으면 모든 요청에 `Authorization: Bearer`로 싣는다.
 pub struct Api {
     base: String,
@@ -529,6 +546,56 @@ impl Api {
     }
 
     // ---- 플레이 다운로드 ----
+
+    /// 곡 zip을 어디서 받을지 묻는다. 티켓을 쓰지 않는다.
+    /// 프록시 캐시에 있으면 프록시가 바로 `200 + X-Cache-Status: HIT`로 답하고, 없으면 서버가 `204`와
+    /// `X-Ebms-Pixeldrain`(JSON)으로 pixeldrain 패키지를 알려준다. 이 경로가 없는 옛 서버(404·405)는 빈 값.
+    pub async fn play_source(&self, song_id: u32, zip_sha256: &str) -> Result<PlaySource> {
+        let path = format!("/api/play/song/{song_id}/source?sha256={zip_sha256}");
+        let resp = self
+            .request(Method::HEAD, self.url(&path))
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let header_str = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        match resp.status() {
+            StatusCode::OK => Ok(PlaySource {
+                cached: header_str("x-cache-status").is_some_and(|v| v.eq_ignore_ascii_case("HIT")),
+                pixeldrain: Vec::new(),
+            }),
+            StatusCode::NO_CONTENT => {
+                let pixeldrain = match header_str("x-ebms-pixeldrain") {
+                    Some(v) => serde_json::from_str(&v)?,
+                    None => Vec::new(),
+                };
+                Ok(PlaySource {
+                    cached: false,
+                    pixeldrain,
+                })
+            }
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Ok(PlaySource::default()),
+            _ => self
+                .check(resp, StatusCode::NO_CONTENT)
+                .map(|_| PlaySource::default()),
+        }
+    }
+
+    /// pixeldrain에서 받아 쓴 곡을 서버 다운로드 기록에 남긴다. 티켓은 쓰지 않는다.
+    pub async fn report_pixeldrain(&self, song_id: u32) -> Result<()> {
+        let resp = self
+            .request(
+                Method::POST,
+                self.url(&format!("/api/play/song/{song_id}/pixeldrain")),
+            )
+            .send()
+            .await?;
+        self.check(resp, StatusCode::NO_CONTENT).map(|_| ())
+    }
 
     /// 곡 zip 전체를 `dest`에 저장하고 sha256을 돌려준다. 서버에서 티켓 1개가 빠진다.
     /// `max`(매니페스트의 zip 크기)보다 많이 보내면 받다가 멈춘다. 0이면 상한 없음.

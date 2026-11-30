@@ -8,6 +8,9 @@
 //!   요청하지 않는다. 티켓은 계정 단위라 다른 곡을 요청해도 같은 `429`가 온다.
 //!   대기 시각은 데이터 폴더에 적어 두어 재시작해도 이어진다.
 //! - 같은 파일·곡을 동시에 요청하면 한 번만 받는다.
+//! - 곡 zip은 이 순서로 받는다. ① 캐싱 프록시(VM)에 캐시돼 있으면 서버 API로(프록시 캐시에서 나감, 티켓 1개)
+//!   ② 아니면 pixeldrain 무료 할당량이 남았을 때 gingerrush 패키지를 pixeldrain에서(티켓 없음, [`crate::pixeldrain`])
+//!   ③ 둘 다 아니거나 ②로 플레이 파일을 다 채우지 못하면 서버 API로(서버가 프록시를 채움, 티켓 1개).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -22,6 +25,7 @@ use crate::cache::Cache;
 use crate::fs::Caller;
 use crate::manifest::{FileEntry, FileKind};
 use crate::paths::Paths;
+use crate::pixeldrain::{self, Pixeldrain};
 use crate::tree::SongInfo;
 use crate::{Error, Result};
 
@@ -41,7 +45,15 @@ pub struct Fetcher {
     /// 마지막으로 로그에 남긴 비구동기 읽기 거절 (곡, 프로그램). 인덱서·썸네일러가 한 곡의 파일을
     /// 잇달아 읽을 때 읽기마다 남기지 않는다.
     last_refused: Mutex<Option<(u32, String)>>,
+    /// 프록시 캐시에 없는 곡을 받을 pixeldrain. None이면 쓰지 않는다.
+    pixeldrain: Option<Pixeldrain>,
+    /// pixeldrain으로 받지 못한 곡과 그 시각(unix 초). [`PIXELDRAIN_RETRY`] 동안 다시 묻지 않는다
+    /// (티켓이 없을 때 구동기가 같은 곡을 거듭 읽어도 매번 확인 요청을 보내지 않게).
+    pixeldrain_skip: Mutex<HashMap<u32, u64>>,
 }
+
+/// pixeldrain으로 받지 못한 곡을 다시 시도하기까지(초)
+const PIXELDRAIN_RETRY: u64 = 10 * 60;
 
 impl Fetcher {
     pub fn new(api: Arc<Api>, cache: Arc<Cache>, paths: Paths) -> Self {
@@ -57,7 +69,17 @@ impl Fetcher {
             locks: Mutex::new(HashMap::new()),
             retry_at: Mutex::new(retry_at),
             last_refused: Mutex::new(None),
+            pixeldrain: Pixeldrain::new()
+                .inspect_err(|e| warn!(%e, "pixeldrain client unavailable"))
+                .ok(),
+            pixeldrain_skip: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// pixeldrain을 쓰지 않거나(None) 다른 할당량 API를 쓴다(테스트).
+    pub fn with_pixeldrain(mut self, pixeldrain: Option<Pixeldrain>) -> Self {
+        self.pixeldrain = pixeldrain;
+        self
     }
 
     pub fn cache(&self) -> &Arc<Cache> {
@@ -124,15 +146,22 @@ impl Fetcher {
     /// 곡 zip 전체를 받아 모든 파일을 캐시에 넣는다.
     /// `program`(요청 프로그램)과 `trigger`(다운로드를 일으킨 곡 안 파일 경로)는 로그용.
     pub async fn ensure_song(&self, song: &SongInfo, program: &str, trigger: &str) -> Result<()> {
-        self.check_backoff()?;
         let lock = self.lock(Key::Song(song.song_id));
         let _guard = lock.lock().await;
-        if song
-            .files
-            .iter()
-            .all(|f| self.cache.contains(song.song_id, &f.path, f.size))
-        {
+        if self.has_all(song, |_| true) {
             return Ok(());
+        }
+        if self.pixeldrain_due(song.song_id) {
+            if self.try_pixeldrain(song, program, trigger).await {
+                return Ok(());
+            }
+            let mut skip = self
+                .pixeldrain_skip
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let now = unix_now();
+            skip.retain(|_, at| now.saturating_sub(*at) < PIXELDRAIN_RETRY);
+            skip.insert(song.song_id, now);
         }
         // 잠금을 기다리는 동안 앞선 요청이 429를 받았을 수 있다.
         self.check_backoff()?;
@@ -190,6 +219,98 @@ impl Fetcher {
         result?;
         self.evict_in_background();
         Ok(())
+    }
+
+    fn pixeldrain_due(&self, song_id: u32) -> bool {
+        let skip = self
+            .pixeldrain_skip
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        skip.get(&song_id)
+            .is_none_or(|&at| unix_now().saturating_sub(at) >= PIXELDRAIN_RETRY)
+    }
+
+    fn has_all(&self, song: &SongInfo, filter: impl Fn(&FileEntry) -> bool) -> bool {
+        song.files
+            .iter()
+            .filter(|f| filter(f))
+            .all(|f| self.cache.contains(song.song_id, &f.path, f.size))
+    }
+
+    /// 프록시 캐시에 없는 곡을 pixeldrain에서 받아 플레이 파일을 모두 채웠으면 true.
+    /// 캐시에 있거나, 패키지가 없거나, 할당량이 모자라거나, 받은 패키지로 다 채우지 못하면 false(서버에서 받는다).
+    async fn try_pixeldrain(&self, song: &SongInfo, program: &str, trigger: &str) -> bool {
+        let Some(pd) = &self.pixeldrain else {
+            return false;
+        };
+        let source = match self.api.play_source(song.song_id, &song.zip_sha256).await {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(song_id = song.song_id, %e, "play source check failed, using server");
+                return false;
+            }
+        };
+        if source.cached {
+            info!(song_id = song.song_id, "song zip cached on proxy");
+            return false;
+        }
+        for pkg in source.pixeldrain {
+            if !pd.has_quota(pkg.size).await {
+                info!(
+                    song_id = song.song_id,
+                    size = pkg.size,
+                    "pixeldrain quota low, using server"
+                );
+                return false;
+            }
+            info!(
+                song_id = song.song_id,
+                package = pkg.name,
+                size = pkg.size,
+                program,
+                trigger,
+                "downloading song package from pixeldrain"
+            );
+            let tmp = self.paths.tmp_file(&format!("song_{}_7z", song.song_id));
+            let result = async {
+                pd.download(&pkg.url, pkg.size, tmp.path()).await?;
+                let cache = self.cache.clone();
+                let song = song.clone();
+                let path = tmp.path().to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    pixeldrain::extract_package(&cache, &song, &path)
+                })
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?
+            }
+            .await;
+            drop(tmp);
+            match result {
+                Ok(put) => info!(
+                    song_id = song.song_id,
+                    package = pkg.name,
+                    put,
+                    "pixeldrain package extracted"
+                ),
+                Err(e) => {
+                    warn!(song_id = song.song_id, package = pkg.name, %e, "pixeldrain download failed");
+                    continue;
+                }
+            }
+            self.evict_in_background();
+            if self.has_all(song, |f| f.kind == FileKind::Play) {
+                if let Err(e) = self.api.report_pixeldrain(song.song_id).await {
+                    warn!(song_id = song.song_id, %e, "pixeldrain download report failed");
+                }
+                return true;
+            }
+            info!(
+                song_id = song.song_id,
+                package = pkg.name,
+                "package differs from song zip, trying next"
+            );
+        }
+        false
     }
 
     /// 티켓을 기다리는 중이면 서버에 묻지 않고 바로 `NoTicket`을 돌려준다.
