@@ -53,8 +53,9 @@ const SECTOR: u64 = 4096;
 /// Qwilight·beatoraja가 곡이 바뀐 줄 알고 켤 때마다 다시 불러오므로 고정한다.
 /// 곡 목록을 담은 폴더만 [`ReadOnlyFs::modified`]로 목록이 바뀐 시각을 보여준다.
 const FILE_TIME: u64 = (1_577_836_800 + 11_644_473_600) * 10_000_000;
-/// 시스템·관리자는 모든 권한, 나머지는 읽기·실행만. 볼륨이 읽기 전용이라 쓰기는 어차피 막힌다.
-const SDDL: windows::core::PCWSTR = w!("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;WD)");
+/// 시스템·관리자는 모든 권한, 나머지는 읽기만(실행 권한 없음: 드라이브의 파일을 프로그램으로 실행하지 못하게).
+/// 폴더 통과는 모든 사용자에게 기본으로 주는 "트래버스 확인 무시" 권한으로 된다. 볼륨이 읽기 전용이라 쓰기는 어차피 막힌다.
+const SDDL: windows::core::PCWSTR = w!("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)");
 
 struct WinFs {
     fs: Arc<dyn ReadOnlyFs>,
