@@ -109,7 +109,10 @@ impl Fetcher {
         if let Some(p) = self.cache.get(song.song_id, &entry.path, entry.size)? {
             return Ok(p);
         }
-        let data = self.api.pre_file(song.song_id, &entry.path).await?;
+        let data = self
+            .api
+            .pre_file(song.song_id, &entry.path, entry.size)
+            .await?;
         verify_entry(entry, &data)?;
         let path = self
             .cache
@@ -143,7 +146,10 @@ impl Fetcher {
         );
         let tmp = self.paths.tmp_file(&format!("song_{}", song.song_id));
         let result = async {
-            let sha = self.api.play_song(song.song_id, tmp.path()).await?;
+            let sha = self
+                .api
+                .play_song(song.song_id, tmp.path(), song.zip_size)
+                .await?;
             if sha != song.zip_sha256 {
                 return Err(Error::Integrity(format!(
                     "song {}: expected {}, got {sha}",
@@ -258,20 +264,28 @@ fn verify_entry(entry: &FileEntry, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// 곡 zip에서 매니페스트(`song.files`)에 있는 파일만 캐시에 푼다.
+///
+/// zip 항목의 크기 정보는 믿지 않고 매니페스트 크기만큼만 읽는다. 크기·CRC가 다르면 그 파일은
+/// 넣지 않는다(압축 폭탄·바꿔치기 방지). 매니페스트에 없는 항목은 풀지 않는다.
 fn extract_song(cache: &Cache, song: &SongInfo, zip_path: &std::path::Path) -> Result<()> {
     let file = std::fs::File::open(zip_path)?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))?;
-    let sizes: HashMap<&str, u64> = song
-        .files
-        .iter()
-        .map(|e| (e.path.as_str(), e.size))
-        .collect();
+    let entries: HashMap<&str, &FileEntry> =
+        song.files.iter().map(|e| (e.path.as_str(), &**e)).collect();
     for i in 0..zip.len() {
-        let mut f = zip.by_index(i)?;
+        let f = zip.by_index(i)?;
         if f.is_dir() {
             continue;
         }
         let name = f.name().to_string();
+        let Some(&entry) = entries.get(name.as_str()) else {
+            warn!(
+                song_id = song.song_id,
+                name, "file not in manifest in song zip, skipped"
+            );
+            continue;
+        };
         if cache.path(song.song_id, &name).is_err() {
             warn!(
                 song_id = song.song_id,
@@ -279,16 +293,96 @@ fn extract_song(cache: &Cache, song: &SongInfo, zip_path: &std::path::Path) -> R
             );
             continue;
         }
-        // 매니페스트에 있고 크기가 같은 파일만 이미 받은 것으로 본다.
-        if sizes
-            .get(name.as_str())
-            .is_some_and(|&size| cache.contains(song.song_id, &name, size))
-        {
+        if cache.contains(song.song_id, &name, entry.size) {
             continue;
         }
-        let mut data = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut data)?;
+        // 매니페스트 크기보다 1바이트 더 읽어 보아 크면 거른다.
+        let mut data = Vec::with_capacity(entry.size.min(f.size()) as usize);
+        f.take(entry.size + 1).read_to_end(&mut data)?;
+        // CRC가 없는 옛 매니페스트는 크기만 맞춰 본다.
+        let crc_ok = entry
+            .crc32_value()
+            .is_none_or(|want| crc32fast::hash(&data) == want);
+        if data.len() as u64 != entry.size || !crc_ok {
+            warn!(
+                song_id = song.song_id,
+                name,
+                size = data.len(),
+                expected = entry.size,
+                crc_ok,
+                "song zip file differs from manifest, skipped"
+            );
+            continue;
+        }
         cache.put(song.song_id, &song.zip_sha256, &name, &data)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Index;
+    use std::io::Write;
+
+    fn entry(path: &str, data: &[u8]) -> Arc<FileEntry> {
+        Arc::new(FileEntry {
+            path: path.into(),
+            size: data.len() as u64,
+            offset: 0,
+            comp_size: 0,
+            crc32: format!("{:08x}", crc32fast::hash(data)),
+            method: 8,
+            kind: FileKind::Play,
+        })
+    }
+
+    #[test]
+    fn extract_song_only_manifest_files_with_matching_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let index = Arc::new(Index::open(&dir.path().join("index.db"))?);
+        std::fs::create_dir_all(dir.path().join("tmp"))?;
+        let cache = Cache::new(
+            dir.path().join("cache"),
+            dir.path().join("tmp"),
+            index,
+            1 << 30,
+        );
+
+        let zip_path = dir.path().join("song.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&zip_path)?);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let big = vec![0u8; 1 << 20];
+        for (name, data) in [
+            ("a.wav", &b"good"[..]),
+            ("extra.exe", &b"not in manifest"[..]),
+            ("bomb.wav", &big[..]),
+            ("swapped.wav", &b"evil"[..]),
+        ] {
+            zip.start_file(name, opts)?;
+            zip.write_all(data)?;
+        }
+        zip.finish()?;
+
+        let song = SongInfo {
+            song_id: 1,
+            zip_size: 0,
+            zip_sha256: "z".into(),
+            files: vec![
+                entry("a.wav", b"good"),
+                // 매니페스트는 작다고 했는데 zip은 1MB
+                entry("bomb.wav", b"tiny"),
+                // 크기는 같고 내용이 다르다
+                entry("swapped.wav", b"good"),
+            ],
+        };
+        extract_song(&cache, &song, &zip_path)?;
+        assert!(cache.contains(1, "a.wav", 4));
+        assert!(!cache.contains(1, "extra.exe", 15));
+        assert!(!cache.contains(1, "bomb.wav", 4));
+        assert!(!cache.contains(1, "bomb.wav", 1 << 20));
+        assert!(!cache.contains(1, "swapped.wav", 4));
+        Ok(())
+    }
 }

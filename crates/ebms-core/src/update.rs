@@ -3,7 +3,10 @@
 //!
 //! zip에 든 파일만 바꾸고, 실행 파일 옆 `data` 폴더(앱 데이터) 등 나머지는 건드리지 않는다.
 //! Windows는 실행 중인 exe를 덮어쓸 수 없지만 이름은 바꿀 수 있으므로, 기존 파일을 `*.old`로 옮긴 뒤
-//! 새 파일을 놓는다. `*.old`는 다음 실행 때 [`cleanup`]이 지운다.
+//! 새 파일을 놓는다. 비켜 둔 파일 목록은 [`OLD_LIST`]에 적어 두고, 다음 실행 때 [`cleanup`]이
+//! 그 목록의 `*.old`만 지운다(실행 폴더에 있던 사용자의 다른 `*.old`는 건드리지 않는다).
+//!
+//! 받는 주소는 이 저장소의 릴리스 다운로드 주소여야 하고, GitHub가 준 SHA-256이 있어야 설치한다.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -21,8 +24,19 @@ pub const ASSET: &str = "ebms-windows-x64.zip";
 const OLD_SUFFIX: &str = ".old";
 /// 새 파일을 풀어 두는 폴더. 같은 드라이브여야 이름 바꾸기로 옮길 수 있어 실행 파일 폴더 안에 둔다.
 const STAGING: &str = ".update";
-/// 앱 데이터 폴더. zip에 있더라도 풀지 않는다.
+/// 앱 데이터 폴더. zip에 있더라도 풀지 않는다. Windows는 대소문자를 가리지 않으므로 그렇게 비교한다.
 const DATA_DIR: &str = "data";
+/// 업데이트가 비켜 둔 파일(`*.old`를 뗀 상대 경로)을 한 줄에 하나씩 적는 파일.
+const OLD_LIST: &str = ".update-old";
+/// [`OLD_LIST`]가 없던 옛 업데이터가 남겼을 수 있는 `*.old`. 실행 폴더 바로 아래의 이 이름만 지운다.
+const LEGACY_OLD: &[&str] = &[
+    "ebms-app.exe",
+    "ebms.exe",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.html",
+];
+/// 패키지를 받을 수 있는 주소의 앞부분
+const DOWNLOAD_PREFIX: &str = "/alsrjs0725/ebms_client/releases/download/";
 
 /// 설치할 수 있는 새 릴리스.
 #[derive(Clone, Debug, Serialize)]
@@ -123,8 +137,41 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     }
 }
 
+/// 패키지 주소가 `https://github.com/alsrjs0725/ebms_client/releases/download/...`인지.
+fn trusted_asset_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    // Url은 `..`·`%2e` 등을 풀어 정규화한 경로를 준다.
+    u.scheme() == "https"
+        && u.host_str() == Some("github.com")
+        && u.port().is_none()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.path().starts_with(DOWNLOAD_PREFIX)
+}
+
+/// `sha256:<64 hex>`에서 hex를 꺼낸다.
+fn sha256_digest(digest: Option<&str>) -> Option<&str> {
+    digest
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// 릴리스 패키지를 받는다. GitHub가 준 SHA-256과 맞는지 확인한다.
+/// 주소가 이 저장소의 릴리스가 아니거나 SHA-256이 없으면 받지 않는다.
 pub async fn download(rel: &Release) -> Result<Vec<u8>> {
+    if !trusted_asset_url(&rel.asset_url) {
+        return Err(Error::Integrity(format!(
+            "{ASSET}: unexpected download url {}",
+            rel.asset_url
+        )));
+    }
+    let Some(want) = sha256_digest(rel.digest.as_deref()) else {
+        return Err(Error::Integrity(format!(
+            "{ASSET}: release has no sha256 digest"
+        )));
+    };
     let resp = http(Duration::from_secs(30))?
         .get(&rel.asset_url)
         .send()
@@ -136,17 +183,11 @@ pub async fn download(rel: &Release) -> Result<Vec<u8>> {
         });
     }
     let data = resp.bytes().await?.to_vec();
-    if let Some(want) = rel
-        .digest
-        .as_deref()
-        .and_then(|d| d.strip_prefix("sha256:"))
-    {
-        let got = crate::sha256_hex(&data);
-        if !got.eq_ignore_ascii_case(want) {
-            return Err(Error::Integrity(format!(
-                "{ASSET}: sha256 {got}, expected {want}"
-            )));
-        }
+    let got = crate::sha256_hex(&data);
+    if !got.eq_ignore_ascii_case(want) {
+        return Err(Error::Integrity(format!(
+            "{ASSET}: sha256 {got}, expected {want}"
+        )));
     }
     Ok(data)
 }
@@ -186,8 +227,10 @@ fn extract(zip: &[u8], to: &Path) -> Result<Vec<PathBuf>> {
             .skip(1)
             .filter(|c| matches!(c, Component::Normal(_)))
             .collect();
-        let first = rel.components().next();
-        if first.is_none() || first == Some(Component::Normal(DATA_DIR.as_ref())) {
+        let Some(Component::Normal(first)) = rel.components().next() else {
+            continue;
+        };
+        if is_data_dir(first) {
             continue;
         }
         let path = to.join(&rel);
@@ -202,6 +245,11 @@ fn extract(zip: &[u8], to: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+fn is_data_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case(DATA_DIR))
+}
+
 fn old_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
     s.push(OLD_SUFFIX);
@@ -212,7 +260,19 @@ fn old_path(path: &Path) -> PathBuf {
 fn swap(staging: &Path, dir: &Path, files: &[PathBuf]) -> Result<()> {
     // 비켜 둔 파일, 새로 놓은 파일
     let mut moved: Vec<PathBuf> = Vec::new();
+    let mut moved_rel: Vec<PathBuf> = Vec::new();
     let mut placed: Vec<PathBuf> = Vec::new();
+    // 지난번에 지우지 못한 `*.old`도 목록에 남긴다.
+    let mut listed = read_old_list(dir);
+    if !dir.join(OLD_LIST).exists() {
+        // 옛 업데이터가 남긴 `*.old`가 아직 있으면 이번 목록에 넣어 다음에 지운다.
+        listed.extend(
+            LEGACY_OLD
+                .iter()
+                .map(PathBuf::from)
+                .filter(|p| old_path(&dir.join(p)).exists()),
+        );
+    }
     let mut step = |rel: &PathBuf| -> std::io::Result<()> {
         let target = dir.join(rel);
         if target.exists() {
@@ -222,6 +282,7 @@ fn swap(staging: &Path, dir: &Path, files: &[PathBuf]) -> Result<()> {
             }
             std::fs::rename(&target, &old)?;
             moved.push(target.clone());
+            moved_rel.push(rel.clone());
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -238,6 +299,14 @@ fn swap(staging: &Path, dir: &Path, files: &[PathBuf]) -> Result<()> {
         }
     }
     let Some(e) = failed else {
+        for rel in moved_rel {
+            if !listed.contains(&rel) {
+                listed.push(rel);
+            }
+        }
+        if let Err(e) = write_old_list(dir, &listed) {
+            tracing::warn!(%e, "could not record replaced files; *.old will stay");
+        }
         return Ok(());
     };
     for target in &placed {
@@ -251,33 +320,65 @@ fn swap(staging: &Path, dir: &Path, files: &[PathBuf]) -> Result<()> {
     Err(e.into())
 }
 
-/// 지난 업데이트가 남긴 `*.old` 파일과 풀다 만 폴더를 지운다. `data` 폴더는 보지 않는다.
-/// 지우지 못한 파일(아직 실행 중인 이전 프로세스가 쥔 파일 등)은 다음에 다시 지운다.
+/// [`OLD_LIST`]에 적힌 상대 경로. 이상한 줄(절대 경로·`..`)은 버린다.
+fn read_old_list(dir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(dir.join(OLD_LIST)) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(PathBuf::from)
+        .filter(|p| {
+            !p.as_os_str().is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)))
+        })
+        .collect()
+}
+
+fn write_old_list(dir: &Path, files: &[PathBuf]) -> std::io::Result<()> {
+    let path = dir.join(OLD_LIST);
+    if files.is_empty() {
+        return match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let mut text = String::new();
+    for f in files {
+        // 패키지 경로는 UTF-8이다(zip의 enclosed_name).
+        text.push_str(&f.to_string_lossy());
+        text.push('\n');
+    }
+    std::fs::write(path, text)
+}
+
+/// 지난 업데이트가 비켜 둔 `*.old`([`OLD_LIST`]에 적힌 것만)와 풀다 만 폴더를 지운다.
+/// 지우지 못한 파일(아직 실행 중인 이전 프로세스가 쥔 파일 등)은 목록에 남겨 다음에 다시 지운다.
 pub fn cleanup(dir: &Path) {
     let _ = std::fs::remove_dir_all(dir.join(STAGING));
-    fn walk(dir: &Path, top: bool) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                if !(top && entry.file_name() == DATA_DIR) {
-                    walk(&path, false);
-                }
-            } else if path
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().ends_with(OLD_SUFFIX))
-                && let Err(e) = std::fs::remove_file(&path)
-            {
-                tracing::debug!(?path, %e, "old file not removed yet");
+    let remove = |old: &Path| -> bool {
+        match std::fs::remove_file(old) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                tracing::debug!(?old, %e, "old file not removed yet");
+                false
             }
         }
+    };
+    let list = dir.join(OLD_LIST);
+    if list.exists() {
+        let left: Vec<PathBuf> = read_old_list(dir)
+            .into_iter()
+            .filter(|rel| !remove(&old_path(&dir.join(rel))))
+            .collect();
+        if let Err(e) = write_old_list(dir, &left) {
+            tracing::debug!(%e, "old file list not updated");
+        }
+    } else {
+        // 목록을 남기지 않던 옛 버전의 업데이트
+        for name in LEGACY_OLD {
+            remove(&old_path(&dir.join(name)));
+        }
     }
-    walk(dir, true);
 }
 
 #[cfg(test)]
@@ -365,6 +466,83 @@ mod tests {
         cleanup(dir);
         assert!(!dir.join("ebms-app.exe.old").exists());
         assert!(dir.join("data/x.old").exists());
+    }
+
+    #[test]
+    fn asset_url_must_be_this_repo_release() {
+        let ok = "https://github.com/alsrjs0725/ebms_client/releases/download/v0.2.2/ebms-windows-x64.zip";
+        assert!(trusted_asset_url(ok));
+        for bad in [
+            "http://github.com/alsrjs0725/ebms_client/releases/download/v0.2.2/a.zip",
+            "https://github.com.evil.com/alsrjs0725/ebms_client/releases/download/v1/a.zip",
+            "https://evil@github.com/alsrjs0725/ebms_client/releases/download/v1/a.zip",
+            "https://github.com:444/alsrjs0725/ebms_client/releases/download/v1/a.zip",
+            "https://github.com/other/ebms_client/releases/download/v1/a.zip",
+            "https://github.com/alsrjs0725/ebms_client/releases/download/../../../other/x/releases/download/v1/a.zip",
+            "https://github.com/alsrjs0725/ebms_client/releases/download/%2e%2e/%2e%2e/%2e%2e/other/a.zip",
+            "not a url",
+        ] {
+            assert!(!trusted_asset_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn digest_required() {
+        let hex = "a".repeat(64);
+        assert_eq!(
+            sha256_digest(Some(&format!("sha256:{hex}"))),
+            Some(hex.as_str())
+        );
+        assert_eq!(sha256_digest(None), None);
+        assert_eq!(sha256_digest(Some("sha256:")), None);
+        assert_eq!(sha256_digest(Some(&format!("md5:{hex}"))), None);
+        assert_eq!(
+            sha256_digest(Some(&format!("sha256:{}", "g".repeat(64)))),
+            None
+        );
+    }
+
+    #[test]
+    fn data_dir_skipped_ignoring_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let zip = make_zip(&[
+            ("ebms-windows-x64/ebms-app.exe", b"new app"),
+            ("ebms-windows-x64/DATA/config.toml", b"x"),
+            ("ebms-windows-x64/Data/a", b"x"),
+        ]);
+        install(&zip, dir, "ebms-app.exe").unwrap();
+        assert!(!dir.join("DATA").exists());
+        assert!(!dir.join("Data").exists());
+    }
+
+    #[test]
+    fn cleanup_keeps_unrelated_old_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("ebms-app.exe"), b"old app").unwrap();
+        std::fs::write(dir.join("report.old"), b"user").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/x.old"), b"user").unwrap();
+        let zip = make_zip(&[("ebms-windows-x64/ebms-app.exe", b"new app")]);
+        install(&zip, dir, "ebms-app.exe").unwrap();
+        assert!(dir.join("ebms-app.exe.old").exists());
+        cleanup(dir);
+        assert!(!dir.join("ebms-app.exe.old").exists());
+        assert!(!dir.join(OLD_LIST).exists());
+        assert!(dir.join("report.old").exists());
+        assert!(dir.join("sub/x.old").exists());
+    }
+
+    #[test]
+    fn cleanup_removes_legacy_old_without_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("ebms-app.exe.old"), b"legacy").unwrap();
+        std::fs::write(dir.join("other.old"), b"user").unwrap();
+        cleanup(dir);
+        assert!(!dir.join("ebms-app.exe.old").exists());
+        assert!(dir.join("other.old").exists());
     }
 
     #[test]

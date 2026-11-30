@@ -32,6 +32,11 @@ const PRE_FILE_TIMEOUT: Duration = Duration::from_secs(300);
 /// `POST /api/pre/song_chunks` 한 번에 보내는 곡 수(서버 한도 20000).
 const SONG_CHUNKS_MAX: usize = 10_000;
 
+/// 메모리로 받는 JSON 응답의 크기 상한. 악의적이거나 고장 난 서버가 메모리를 다 쓰게 하지 않는다.
+const MAX_JSON: u64 = 64 << 20;
+/// 매니페스트 청크(JSON) 하나의 크기 상한. 곡 수천 개의 파일 목록이 들어 있어 넉넉히 둔다.
+const MAX_MANIFEST: u64 = 512 << 20;
+
 #[derive(Debug, Deserialize)]
 pub struct Version {
     pub api: u32,
@@ -309,12 +314,12 @@ impl Api {
     }
 
     pub async fn version(&self) -> Result<Version> {
-        Ok(self.get("/api/version").await?.json().await?)
+        json(self.get("/api/version").await?).await
     }
 
     /// 지금 게시 중인 공지.
     pub async fn notices(&self) -> Result<Vec<Notice>> {
-        Ok(self.get("/api/notices").await?.json().await?)
+        json(self.get("/api/notices").await?).await
     }
 
     // ---- 로그인 ----
@@ -350,14 +355,13 @@ impl Api {
                 detail: String,
             }
             let status = resp.status();
-            let detail = resp
-                .json::<Detail>()
+            let detail = json::<Detail>(resp)
                 .await
                 .map(|d| d.detail)
                 .unwrap_or_else(|_| status.to_string());
             return Err(Error::Auth(detail));
         }
-        let token: Token = self.check(resp, StatusCode::OK)?.json().await?;
+        let token: Token = json(self.check(resp, StatusCode::OK)?).await?;
         self.set_session(Some(token.session_key.clone()));
         Ok(token)
     }
@@ -377,7 +381,7 @@ impl Api {
     }
 
     pub async fn me(&self) -> Result<Me> {
-        let mut me: Me = self.get("/api/me").await?.json().await?;
+        let mut me: Me = json(self.get("/api/me").await?).await?;
         me.tickets.localize(crate::hub::unix_now());
         Ok(me)
     }
@@ -401,7 +405,7 @@ impl Api {
             #[serde(default)]
             chart_layout: Option<String>,
         }
-        let raw: Raw = self.get("/api/pre/tables").await?.json().await?;
+        let raw: Raw = json(self.get("/api/pre/tables").await?).await?;
         let chunks = raw
             .chunks
             .into_iter()
@@ -431,7 +435,7 @@ impl Api {
                 .json(&serde_json::json!({ "songs": part }))
                 .send()
                 .await?;
-            let raw: Raw = self.check(resp, StatusCode::OK)?.json().await?;
+            let raw: Raw = json(self.check(resp, StatusCode::OK)?).await?;
             for (k, v) in raw.chunks {
                 let id = k.parse().map_err(|_| {
                     Error::Other(format!("bad song id {k:?} from /api/pre/song_chunks"))
@@ -449,7 +453,7 @@ impl Api {
             .json(&serde_json::json!({ "md5": md5, "sha256": sha256 }))
             .send()
             .await?;
-        Ok(self.check(resp, StatusCode::OK)?.json().await?)
+        json(self.check(resp, StatusCode::OK)?).await
     }
 
     /// 차트·사전 청크의 크기.
@@ -459,7 +463,7 @@ impl Api {
             chart: BTreeMap<String, ChunkSize>,
             asset: BTreeMap<String, ChunkSize>,
         }
-        let raw: Raw = self.get("/api/pre/sizes").await?.json().await?;
+        let raw: Raw = json(self.get("/api/pre/sizes").await?).await?;
         let keyed = |map: BTreeMap<String, ChunkSize>| {
             map.into_iter()
                 .map(|(k, v)| {
@@ -481,7 +485,7 @@ impl Api {
 
     async fn hash_map(&self, path: &str) -> Result<BTreeMap<u32, String>> {
         // JSON 키는 문자열이다.
-        let raw: BTreeMap<String, String> = self.get(path).await?.json().await?;
+        let raw: BTreeMap<String, String> = json(self.get(path).await?).await?;
         raw.into_iter()
             .map(|(k, v)| {
                 k.parse()
@@ -493,11 +497,8 @@ impl Api {
 
     /// 매니페스트 청크를 받아 압축 해제된 JSON의 sha256과 함께 돌려준다.
     pub async fn manifest(&self, chunk_id: u32) -> Result<(String, Vec<SongManifest>)> {
-        let body = self
-            .get(&format!("/api/pre/manifest/{chunk_id}"))
-            .await?
-            .bytes()
-            .await?;
+        let resp = self.get(&format!("/api/pre/manifest/{chunk_id}")).await?;
+        let body = read_limited(resp, MAX_MANIFEST).await?;
         Ok((crate::sha256_hex(&body), serde_json::from_slice(&body)?))
     }
 
@@ -514,7 +515,8 @@ impl Api {
     }
 
     /// 사전 청크에 아직 없는 곡의 사전 파일(배너·프리뷰 등) 하나를 압축 푼 내용으로 받는다.
-    pub async fn pre_file(&self, song_id: u32, path: &str) -> Result<Bytes> {
+    /// `max`(매니페스트의 파일 크기)보다 크면 받다가 멈춘다.
+    pub async fn pre_file(&self, song_id: u32, path: &str, max: u64) -> Result<Bytes> {
         let mut url = Url::parse(&self.url(&format!("/api/pre/song/{song_id}/file")))
             .map_err(|e| Error::Config(format!("bad server url {}: {e}", self.base)))?;
         url.query_pairs_mut().append_pair("path", path);
@@ -523,16 +525,17 @@ impl Api {
             .timeout(PRE_FILE_TIMEOUT)
             .send()
             .await?;
-        Ok(self.check(resp, StatusCode::OK)?.bytes().await?)
+        read_limited(self.check(resp, StatusCode::OK)?, max).await
     }
 
     // ---- 플레이 다운로드 ----
 
     /// 곡 zip 전체를 `dest`에 저장하고 sha256을 돌려준다. 서버에서 티켓 1개가 빠진다.
+    /// `max`(매니페스트의 zip 크기)보다 많이 보내면 받다가 멈춘다. 0이면 상한 없음.
     ///
     /// 전송이 중간에 끊기면 `Range` + `If-Range: <ETag>`로 받은 데까지 이어받는다.
     /// 서버는 grant 시간 안의 이어받기(206)에는 티켓을 더 쓰지 않는다.
-    pub async fn play_song(&self, song_id: u32, dest: &Path) -> Result<String> {
+    pub async fn play_song(&self, song_id: u32, dest: &Path, max: u64) -> Result<String> {
         let path = format!("/api/play/song/{song_id}");
         let url = self.url(&path);
         let resp = self.get(&path).await?;
@@ -545,7 +548,7 @@ impl Api {
         let mut attempt = 0;
         loop {
             let err = match next {
-                Ok(r) => match copy_body(r, &mut file, &mut hasher, &mut written).await {
+                Ok(r) => match copy_body(r, &mut file, &mut hasher, &mut written, max).await {
                     Ok(()) => break,
                     Err(e) => e,
                 },
@@ -598,20 +601,55 @@ impl Api {
 }
 
 /// 응답 본문을 `file` 끝에 덧붙이고 해시·받은 크기를 갱신한다.
+/// 모두 합쳐 `max` 바이트를 넘으면 멈춘다. 0이면 상한 없음.
 async fn copy_body(
     resp: reqwest::Response,
     file: &mut tokio::fs::File,
     hasher: &mut Sha256,
     written: &mut u64,
+    max: u64,
 ) -> Result<()> {
+    let url = resp.url().to_string();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
+        if max > 0 && *written + chunk.len() as u64 > max {
+            return Err(too_large(&url, max));
+        }
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
         *written += chunk.len() as u64;
     }
     Ok(())
+}
+
+fn too_large(url: &str, max: u64) -> Error {
+    Error::Integrity(format!("{url}: response larger than {max} bytes"))
+}
+
+/// 응답 본문을 최대 `max` 바이트까지 메모리로 읽는다. 더 크면 받다가 멈추고 에러.
+async fn read_limited(resp: reqwest::Response, max: u64) -> Result<Bytes> {
+    let url = resp.url().to_string();
+    if resp.content_length().is_some_and(|n| n > max) {
+        return Err(too_large(&url, max));
+    }
+    let mut buf = Vec::with_capacity(resp.content_length().unwrap_or(0) as usize);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if (buf.len() + chunk.len()) as u64 > max {
+            return Err(too_large(&url, max));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.into())
+}
+
+/// JSON 응답을 [`MAX_JSON`]까지만 읽어 푼다.
+async fn json<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
+    Ok(serde_json::from_slice(
+        &read_limited(resp, MAX_JSON).await?,
+    )?)
 }
 
 /// `Content-Range: bytes <start>-<end>/<total>`의 시작 위치.
@@ -625,7 +663,7 @@ async fn save(resp: reqwest::Response, dest: &Path) -> Result<String> {
     let mut file = tokio::fs::File::create(dest).await?;
     let mut hasher = Sha256::new();
     let mut written = 0;
-    copy_body(resp, &mut file, &mut hasher, &mut written).await?;
+    copy_body(resp, &mut file, &mut hasher, &mut written, 0).await?;
     file.flush().await?;
     file.sync_all().await?;
     Ok(hex::encode(hasher.finalize()))
