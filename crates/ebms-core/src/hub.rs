@@ -403,42 +403,38 @@ impl Server {
     }
 
     /// 곡 폴더 이름(`00123 Artist - Title`)에 `query`가 든 곡. 대소문자를 무시하고, 빈칸으로 나눈 낱말이 모두
-    /// 들어 있어야 한다. 최대 [`SONG_SEARCH_LIMIT`]곡. 인덱스를 읽으므로 런타임 밖에서 부른다.
+    /// 들어 있어야 한다. 최대 [`SONG_SEARCH_LIMIT`]곡. 동기화 때 메모리에 둔 곡 목록에서 찾으므로 인덱스를 읽지 않는다.
     pub fn search_songs(&self, query: &str) -> Result<Vec<SongHit>> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         if words.is_empty() {
             return Ok(Vec::new());
         }
         let hits = self
-            .client
-            .index
-            .song_folders()?
-            .into_iter()
-            .map(|(song_id, folder)| SongHit {
-                song_id,
-                dir: crate::tree::song_dir_name(song_id, &folder),
-            })
-            .filter(|h| {
-                let dir = h.dir.to_lowercase();
-                words.iter().all(|w| dir.contains(w.as_str()))
-            })
+            .fs
+            .songs()
+            .iter()
+            .filter(|s| words.iter().all(|w| s.lower.contains(w.as_str())))
             .take(SONG_SEARCH_LIMIT)
+            .map(|s| SongHit {
+                song_id: s.song_id,
+                dir: s.dir.clone(),
+            })
             .collect();
         Ok(hits)
     }
 
     /// 연결한 개인 채보 전체. 인덱스를 읽으므로 런타임 밖에서 부른다.
     pub fn personal_charts(&self) -> Result<Vec<LinkedChart>> {
-        let index = &self.client.index;
-        let dirs: std::collections::HashMap<u32, String> =
-            index.song_folders()?.into_iter().collect();
-        Ok(index
+        let songs = self.fs.songs();
+        let dirs: std::collections::HashMap<u32, &str> =
+            songs.iter().map(|s| (s.song_id, s.dir.as_str())).collect();
+        Ok(self
+            .client
+            .index
             .personal_list()?
             .into_iter()
             .map(|chart| LinkedChart {
-                dir: dirs
-                    .get(&chart.song_id)
-                    .map(|f| crate::tree::song_dir_name(chart.song_id, f)),
+                dir: dirs.get(&chart.song_id).map(|d| d.to_string()),
                 chart,
             })
             .collect())
@@ -459,8 +455,8 @@ impl Server {
         })
         .await
         .map_err(|e| Error::Other(e.to_string()));
-        // 일부만 연결됐어도 보이도록 실패와 상관없이 다시 만든다.
-        self.reload().await;
+        // 일부만 연결됐어도 보이도록 실패와 상관없이 그 곡만 다시 읽게 한다.
+        self.fs.refresh_song(song_id);
         added?
     }
 
@@ -473,7 +469,7 @@ impl Server {
         .await
         .map_err(|e| Error::Other(e.to_string()))
         .and_then(|r| r)?;
-        self.reload().await;
+        self.fs.refresh_song(song_id);
         Ok(removed)
     }
 

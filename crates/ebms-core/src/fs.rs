@@ -122,8 +122,34 @@ pub trait ReadOnlyFs: Send + Sync {
     }
 }
 
+/// 서버의 곡 하나(가상 드라이브에 안 보이는 곡 포함). 개인 채보를 연결할 곡 찾기에 쓴다.
+#[derive(Clone, Debug)]
+pub struct SongName {
+    pub song_id: u32,
+    /// 곡 폴더 이름(`00123 Artist - Title`)
+    pub dir: String,
+    /// 검색용 소문자 `dir`
+    pub(crate) lower: String,
+}
+
+fn song_names(folders: &[(u32, String)]) -> Vec<SongName> {
+    folders
+        .iter()
+        .map(|(song_id, folder)| {
+            let dir = crate::tree::song_dir_name(*song_id, folder);
+            SongName {
+                song_id: *song_id,
+                lower: dir.to_lowercase(),
+                dir,
+            }
+        })
+        .collect()
+}
+
 pub struct EbmsFs {
     tree: RwLock<Arc<Tree>>,
+    /// 전체 곡 목록. 트리를 다시 만들 때(동기화 뒤) 같이 다시 읽어 메모리에 둔다.
+    songs: RwLock<Arc<Vec<SongName>>>,
     index: Arc<Index>,
     fetcher: Arc<Fetcher>,
     paths: Paths,
@@ -133,9 +159,12 @@ pub struct EbmsFs {
 
 impl EbmsFs {
     pub fn new(index: Arc<Index>, fetcher: Arc<Fetcher>, paths: Paths, rt: Handle) -> Result<Self> {
-        let tree = Tree::open(index.clone())?;
+        let folders = index.song_folders()?;
+        let songs = song_names(&folders);
+        let tree = Tree::open_with(index.clone(), folders)?;
         Ok(Self {
             tree: RwLock::new(Arc::new(tree)),
+            songs: RwLock::new(Arc::new(songs)),
             index,
             fetcher,
             paths,
@@ -147,9 +176,22 @@ impl EbmsFs {
     /// 동기화 후 트리를 다시 만든다. 같은 경로는 같은 ino를 유지한다.
     /// 인덱스를 읽으므로 런타임 밖(`spawn_blocking`)에서 부른다.
     pub fn reload(&self) -> Result<()> {
-        let tree = Tree::open(self.index.clone())?;
+        let folders = self.index.song_folders()?;
+        let songs = song_names(&folders);
+        let tree = Tree::open_with(self.index.clone(), folders)?;
         *self.tree.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tree);
+        *self.songs.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(songs);
         Ok(())
+    }
+
+    /// 곡 하나의 파일만 바뀌었을 때(개인 채보). 트리 전체를 다시 만들지 않는다.
+    pub fn refresh_song(&self, song_id: u32) {
+        self.tree().forget(song_id);
+    }
+
+    /// 메모리에 둔 전체 곡 목록. 인덱스를 읽지 않는다.
+    pub fn songs(&self) -> Arc<Vec<SongName>> {
+        self.songs.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn tree(&self) -> Arc<Tree> {

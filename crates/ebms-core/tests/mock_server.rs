@@ -890,9 +890,23 @@ fn personal_chart_shows_in_song_folder_without_upload() {
         0
     );
 
+    // 트리를 다시 만들지 않고 그 곡만 다시 읽어도 바로 보이고, 곡 파일 ino는 그대로다.
+    let bgm = fs.resolve(&format!("{SONG}/bgm01.wav")).map(|a| a.ino);
+    let src2 = env._dir.path().join("second.bms");
+    std::fs::write(&src2, b"#TITLE second\n").unwrap();
+    ebms_core::personal::add(&env.client.paths, &env.client.index, 1, &src2).unwrap();
+    fs.refresh_song(1);
+    assert_eq!(
+        read_all(&fs, &format!("{SONG}/second.bms")).unwrap(),
+        b"#TITLE second\n"
+    );
+    assert_eq!(fs.resolve(&format!("{SONG}/bgm01.wav")).map(|a| a.ino), bgm);
+
     ebms_core::personal::remove(&env.client.paths, &env.client.index, 1, "my_another.bme").unwrap();
-    fs.reload().unwrap();
+    fs.refresh_song(1);
     assert!(fs.resolve(&format!("{SONG}/my_another.bme")).is_none());
+    // 곡 찾기용 목록은 메모리에 있다.
+    assert!(fs.songs().iter().any(|s| s.song_id == 1 && s.dir == SONG));
 }
 
 #[test]
