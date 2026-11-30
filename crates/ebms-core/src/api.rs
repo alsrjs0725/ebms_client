@@ -585,8 +585,9 @@ impl Api {
         }
     }
 
-    /// pixeldrain에서 받아 쓴 곡을 서버 다운로드 기록에 남긴다. 티켓은 쓰지 않는다.
-    pub async fn report_pixeldrain(&self, song_id: u32) -> Result<()> {
+    /// 곡을 pixeldrain에서 받기 직전에 티켓 1개를 쓴다(서버에서 받을 때와 같은 티켓, grant 안 같은 곡은 재차감 없음).
+    /// 티켓이 없으면 `NoTicket`.
+    pub async fn claim_pixeldrain(&self, song_id: u32) -> Result<()> {
         let resp = self
             .request(
                 Method::POST,
