@@ -24,10 +24,14 @@ jobs:
             platform: windows-x64
             exe: ".exe"
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write      # 빌드 증명(attestation) 서명
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      # 릴리스 빌드는 캐시 없이 처음부터 빌드합니다(클린 빌드)
       - run: cargo test --workspace
       - run: cargo build --release -p ebms-app --features tauri/custom-protocol
       - uses: taiki-e/install-action@v2
@@ -44,6 +48,12 @@ jobs:
           cp "target/release/ebms-app${{ matrix.exe }}" LICENSE THIRD_PARTY_LICENSES.html "dist/$name/"
           cd dist
           7z a "$name.zip" "$name" >/dev/null
+      # 이 저장소의 이 커밋에서 GitHub Actions가 빌드했다는 증명(gh attestation verify로 확인)
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/ebms-${{ matrix.platform }}.zip
+            dist/ebms-${{ matrix.platform }}/ebms-app${{ matrix.exe }}
       - uses: actions/upload-artifact@v4
         with:
           name: ebms-${{ matrix.platform }}
@@ -62,20 +72,82 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: GitHub Release 업로드
+      # 저장소 시크릿 VIRUSTOTAL_API_KEY가 있으면 exe·zip을 VirusTotal에 제출합니다(없으면 건너뜀).
+      - name: VirusTotal 제출
+        id: vt
+        env:
+          VT_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
         run: |
+          set -euo pipefail
+          if [ -z "$VT_KEY" ]; then
+            echo "::warning::VIRUSTOTAL_API_KEY 시크릿이 없어 VirusTotal 제출을 건너뜁니다."
+            exit 0
+          fi
+          mkdir -p vt && cd vt
+          unzip -q ../dist/ebms-windows-x64.zip
+          for f in ../dist/ebms-windows-x64.zip ebms-windows-x64/ebms-app.exe; do
+            # 32MB를 넘는 파일은 큰 파일용 업로드 주소를 받아 올립니다.
+            url=https://www.virustotal.com/api/v3/files
+            if [ "$(stat -c %s "$f")" -gt 32000000 ]; then
+              url=$(curl -fsS -H "x-apikey: $VT_KEY" https://www.virustotal.com/api/v3/files/upload_url | jq -r .data)
+            fi
+            for i in 1 2 3; do
+              curl -fsS -H "x-apikey: $VT_KEY" -F "file=@$f" "$url" >/dev/null && break
+              [ "$i" = 3 ] && { echo "::warning::VirusTotal 제출 실패: $f"; exit 0; }
+              sleep 20
+            done
+          done
+          echo "submitted=1" >> "$GITHUB_OUTPUT"
+      - name: GitHub Release 업로드
+        env:
+          VT_SUBMITTED: ${{ steps.vt.outputs.submitted }}
+        run: |
+          set -euo pipefail
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
-          notes="커밋 ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). Windows 가상 드라이브에는 WinFsp(https://winfsp.dev/rel/) 설치가 필요합니다."
+          repo_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           if [ "$GITHUB_REF_NAME" = "release" ]; then
             tag="v$version"
             if gh release view "$tag" >/dev/null 2>&1; then
               echo "::error::$tag 릴리스가 이미 있습니다. Cargo.toml의 workspace 버전을 올린 뒤 병합하세요."
               exit 1
             fi
-            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "EBMS $tag" --notes "$notes"
           else
             tag="stage"
+          fi
+          # 직전 정식 릴리스(새로 만들기 전에 조회)
+          prev=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+
+          mkdir -p vt && cd vt
+          unzip -qo ../dist/ebms-windows-x64.zip
+          cd ..
+          {
+            echo "커밋 ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). Windows 가상 드라이브에는 WinFsp(https://winfsp.dev/rel/) 설치가 필요합니다."
+            echo
+            if [ -n "$prev" ]; then
+              echo "이전 릴리스($prev)와 비교: $repo_url/compare/$prev...${GITHUB_SHA}"
+              echo
+            fi
+            echo "## 검증"
+            echo
+            echo "GitHub Actions가 공개 소스에서 캐시 없이 빌드했습니다. 빌드 기록: $repo_url/actions/runs/$GITHUB_RUN_ID"
+            echo
+            for f in dist/ebms-windows-x64.zip vt/ebms-windows-x64/ebms-app.exe; do
+              sum=$(sha256sum "$f" | cut -d' ' -f1)
+              echo "- $(basename "$f")"
+              echo "  - SHA-256: $sum"
+              if [ -n "${VT_SUBMITTED:-}" ]; then
+                echo "  - VirusTotal: https://www.virustotal.com/gui/file/$sum"
+              fi
+            done
+            echo
+            echo "빌드 증명 확인: gh attestation verify ebms-windows-x64.zip -R $GITHUB_REPOSITORY"
+          } > notes.md
+          cat notes.md
+
+          if [ "$tag" = "stage" ]; then
             gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
             gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease \
-              --title "EBMS stage (v$version, ${GITHUB_SHA::7})" --notes "$notes"
+              --title "EBMS stage (v$version, ${GITHUB_SHA::7})" --notes-file notes.md
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "EBMS $tag" --notes-file notes.md
           fi
