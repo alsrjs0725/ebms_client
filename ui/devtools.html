@@ -11,16 +11,35 @@
   <header class="devtools-bar">
     <strong>열린 파일</strong>
     <input id="filter" type="search" placeholder="경로·프로세스 필터">
+    <select id="status">
+      <option value="">전체</option>
+      <option value="refused">열지 못함</option>
+      <option value="triggered">다운로드를 일으킴</option>
+      <option value="downloaded">받은 뒤 열림</option>
+      <option value="local">바로 열림</option>
+      <option value="unread">읽지 않음</option>
+    </select>
     <label><input id="pause" type="checkbox"> 일시정지</label>
     <button id="clear" class="secondary">지우기</button>
-    <span id="count" class="muted"></span>
   </header>
-  <p class="muted devtools-note">이 창이 열려 있는 동안만 기록합니다. 최근 1000개까지 메모리에만 둡니다.</p>
+  <p class="legend">
+    <span class="access-refused">■ 열지 못함</span>
+    <span class="access-triggered">■ 다운로드를 일으킴</span>
+    <span class="access-downloaded">■ 받은 뒤 열림</span>
+    <span class="access-local">■ 바로 열림(캐시·차트·사전 청크)</span>
+    <span>■ 열기만 하고 읽지 않음</span>
+  </p>
+  <p class="muted devtools-note">이 창이 열려 있는 동안만 기록합니다. 최근 10만 개까지 메모리에만 두고 200개씩 넘겨 봅니다. 비고: 열지 못한 이유, 또는 곡을 받은 곳(VM 캐시·홈서버·pixeldrain).</p>
   <table class="opens">
     <thead>
-      <tr><th>시각</th><th>프로세스</th><th>경로</th><th>크기</th></tr>
+      <tr><th>시각</th><th>프로세스</th><th>경로</th><th>크기</th><th>비고</th></tr>
     </thead>
     <tbody id="rows"></tbody>
   </table>
+  <div class="pager">
+    <button id="prev" class="secondary">이전</button>
+    <span id="count" class="muted"></span>
+    <button id="next" class="secondary">다음</button>
+  </div>
 </body>
 </html>

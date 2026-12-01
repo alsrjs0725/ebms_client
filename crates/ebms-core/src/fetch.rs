@@ -161,6 +161,20 @@ impl Fetcher {
             error = rec.error.as_deref().unwrap_or(""),
             "song download source"
         );
+        let source = match rec.source {
+            DownloadSource::VmCache => "VM 캐시",
+            DownloadSource::HomeServer => "홈서버",
+            DownloadSource::Pixeldrain => "pixeldrain",
+            DownloadSource::Failed => "",
+        };
+        if !source.is_empty() {
+            let source = if rec.pixeldrain_fallback {
+                format!("{source} (pixeldrain 실패 후)")
+            } else {
+                source.to_string()
+            };
+            self.access_log.set_source(rec.song_id, &source);
+        }
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         recent.push_front(rec);
         recent.truncate(RECENT_DOWNLOADS);
