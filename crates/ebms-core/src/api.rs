@@ -634,10 +634,21 @@ impl Api {
     ///
     /// 전송이 중간에 끊기면 `Range` + `If-Range: <ETag>`로 받은 데까지 이어받는다.
     /// 서버는 grant 시간 안의 이어받기(206)에는 티켓을 더 쓰지 않는다.
-    pub async fn play_song(&self, song_id: u32, dest: &Path, max: u64) -> Result<String> {
+    /// 돌려주는 값: (받은 zip의 sha256, 첫 응답의 `X-Cache-Status`(프록시를 거치면 HIT/MISS, 아니면 None)).
+    pub async fn play_song(
+        &self,
+        song_id: u32,
+        dest: &Path,
+        max: u64,
+    ) -> Result<(String, Option<String>)> {
         let path = format!("/api/play/song/{song_id}");
         let url = self.url(&path);
         let resp = self.get(&path).await?;
+        let cache_status = resp
+            .headers()
+            .get("x-cache-status")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_ascii_uppercase());
         // ETag가 없는 서버면 이어받지 않는다.
         let etag = resp.headers().get(header::ETAG).cloned();
         let mut file = tokio::fs::File::create(dest).await?;
@@ -695,7 +706,7 @@ impl Api {
         }
         file.flush().await?;
         file.sync_all().await?;
-        Ok(hex::encode(hasher.finalize()))
+        Ok((hex::encode(hasher.finalize()), cache_status))
     }
 }
 

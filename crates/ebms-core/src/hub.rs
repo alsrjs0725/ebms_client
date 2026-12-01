@@ -649,6 +649,41 @@ impl Hub {
         Ok(())
     }
 
+    /// 프로그램이 열려고 한 파일 기록 한 쪽(디버그용, 최근 읽은 순). 서버에 연결하지 않았으면 빈 쪽.
+    pub fn file_access(
+        &self,
+        page: usize,
+        per_page: usize,
+        status: Option<crate::access_log::AccessStatus>,
+        query: &str,
+    ) -> crate::access_log::AccessPage {
+        match self.server() {
+            Some(s) => s
+                .client
+                .fetcher
+                .access_log()
+                .page(page, per_page, status, query),
+            None => crate::access_log::AccessPage {
+                entries: Vec::new(),
+                total: 0,
+            },
+        }
+    }
+
+    /// 파일 읽기 기록을 비운다.
+    pub fn clear_file_access(&self) {
+        if let Some(s) = self.server() {
+            s.client.fetcher.access_log().clear();
+        }
+    }
+
+    /// 최근 곡 다운로드와 출처(디버그용, 최신이 앞). 서버에 연결하지 않았으면 빈 목록.
+    pub fn recent_downloads(&self) -> Vec<crate::fetch::DownloadRecord> {
+        self.server()
+            .map(|s| s.client.fetcher.recent_downloads())
+            .unwrap_or_default()
+    }
+
     /// 캐시 한도(GB)를 바꿔 저장하고, 줄었으면 넘는 만큼 오래 안 쓴 곡부터 지운다.
     pub async fn set_cache_limit_gb(&self, gb: u64) -> Result<()> {
         if gb == 0 {

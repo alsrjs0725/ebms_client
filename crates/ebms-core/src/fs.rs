@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use tokio::runtime::Handle;
 
+use crate::access_log::AccessStatus;
 use crate::fetch::Fetcher;
 use crate::index::Index;
 use crate::manifest::{FileEntry, FileKind};
@@ -250,16 +251,20 @@ impl ReadOnlyFs for EbmsFs {
     }
 
     fn read(&self, ino: Ino, offset: u64, size: u32, caller: &dyn Caller) -> Result<Vec<u8>> {
-        match self.plan(ino, offset, size, caller)? {
-            Plan::Done(data) => Ok(data),
-            Plan::Fetch { song, entry, len } => {
+        let result = match self.plan(ino, offset, size, caller) {
+            Ok(Plan::Done(data)) => Ok((data, AccessStatus::Local)),
+            Ok(Plan::Cached(data)) => Ok((data, AccessStatus::Cached)),
+            Ok(Plan::Fetch { song, entry, len }) => {
                 let fetcher = self.fetcher.clone();
-                let path = self
-                    .rt
-                    .block_on(async move { fetcher.ensure(&song, &entry, caller).await })?;
-                read_at(&path, offset, len)
+                self.rt
+                    .block_on(async move { fetcher.ensure_status(&song, &entry, caller).await })
+                    .and_then(|(path, status)| read_at(&path, offset, len).map(|d| (d, status)))
             }
-        }
+            Err(e) => Err(e),
+        };
+        let target = self.target(ino);
+        note(&self.fetcher, target.as_ref(), &caller.name(), &result);
+        result.map(|(data, _)| data)
     }
 
     fn read_async(
@@ -270,27 +275,70 @@ impl ReadOnlyFs for EbmsFs {
         caller: Box<dyn Caller>,
         done: ReadDone,
     ) {
+        let target = self.target(ino);
         let (song, entry, len) = match self.plan(ino, offset, size, &*caller) {
             Ok(Plan::Fetch { song, entry, len }) => (song, entry, len),
-            Ok(Plan::Done(data)) => return done(Ok(data)),
-            Err(e) => return done(Err(e)),
+            Ok(Plan::Done(data)) => {
+                let result = Ok((data, AccessStatus::Local));
+                note(&self.fetcher, target.as_ref(), &caller.name(), &result);
+                return done(result.map(|(d, _)| d));
+            }
+            Ok(Plan::Cached(data)) => {
+                let result = Ok((data, AccessStatus::Cached));
+                note(&self.fetcher, target.as_ref(), &caller.name(), &result);
+                return done(result.map(|(d, _)| d));
+            }
+            Err(e) => {
+                let result = Err(e);
+                note(&self.fetcher, target.as_ref(), &caller.name(), &result);
+                return done(result.map(|(d, _): (Vec<u8>, AccessStatus)| d));
+            }
         };
         let fetcher = self.fetcher.clone();
         self.rt.spawn(async move {
-            let result = match fetcher.ensure(&song, &entry, &*caller).await {
-                Ok(path) => tokio::task::spawn_blocking(move || read_at(&path, offset, len))
-                    .await
-                    .unwrap_or_else(|e| Err(Error::Other(e.to_string()))),
+            let result = match fetcher.ensure_status(&song, &entry, &*caller).await {
+                Ok((path, status)) => {
+                    tokio::task::spawn_blocking(move || read_at(&path, offset, len))
+                        .await
+                        .unwrap_or_else(|e| Err(Error::Other(e.to_string())))
+                        .map(|d| (d, status))
+                }
                 Err(e) => Err(e),
             };
-            done(result);
+            note(&fetcher, target.as_ref(), &caller.name(), &result);
+            done(result.map(|(d, _)| d));
         });
+    }
+}
+
+/// 읽기 하나를 디버그 기록에 남긴다. `target`은 (가상 드라이브 경로, 곡 번호).
+fn note(
+    fetcher: &Fetcher,
+    target: Option<&(String, u32)>,
+    program: &str,
+    result: &Result<(Vec<u8>, AccessStatus)>,
+) {
+    let Some((path, song_id)) = target else {
+        return;
+    };
+    let log = fetcher.access_log();
+    match result {
+        Ok((_, status)) => log.record(path, *song_id, program, *status, None),
+        Err(e) => log.record(
+            path,
+            *song_id,
+            program,
+            AccessStatus::Refused,
+            Some(e.to_string()),
+        ),
     }
 }
 
 /// 읽기를 바로 끝낼 수 있는지, 다운로드가 필요한지.
 enum Plan {
     Done(Vec<u8>),
+    /// 캐시에 있던 에셋
+    Cached(Vec<u8>),
     Fetch {
         song: Arc<SongInfo>,
         entry: Arc<FileEntry>,
@@ -299,6 +347,13 @@ enum Plan {
 }
 
 impl EbmsFs {
+    /// 디버그 기록용 (경로, 곡 번호)
+    fn target(&self, ino: Ino) -> Option<(String, u32)> {
+        let tree = self.tree();
+        let (song, _, _) = tree.file(ino)?;
+        Some((tree.path(ino)?, song.song_id))
+    }
+
     /// 차트, 사전 청크, 개인 채보, 캐시에 있는 에셋은 바로 읽는다. 받아야 하면 [`Plan::Fetch`].
     /// Qwilight 미리듣기 로드가 읽는 플레이 파일은 받지 않고 [`Error::PreviewOnly`].
     /// 게이트는 preview 음원을 열 때([`ReadOnlyFs::opened`]) 열고, 처음부터 읽을 때도 연다(open을 알리지 않는 백엔드).
@@ -348,7 +403,7 @@ impl EbmsFs {
                         if entry.kind == FileKind::Play && self.preview.previewing(song.song_id) {
                             self.preview.touch(song.song_id, Instant::now());
                         }
-                        read_at(&path, offset, len).map(Plan::Done)
+                        read_at(&path, offset, len).map(Plan::Cached)
                     }
                     None if entry.kind == FileKind::Play
                         && self.preview.previewing(song.song_id)

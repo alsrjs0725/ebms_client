@@ -21,6 +21,7 @@
 //! - [`notice`]: 서버 공지. 상주 앱이 켜질 때 아직 확인하지 않은 공지를 띄운다
 //! - [`update`]: 클라이언트 자동 업데이트 (GitHub Releases)
 
+pub mod access_log;
 pub mod api;
 pub mod auth;
 pub mod cache;

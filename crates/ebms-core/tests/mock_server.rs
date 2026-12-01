@@ -13,9 +13,11 @@ use axum::response::{IntoResponse, Redirect};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ebms_core::access_log::AccessStatus;
 use ebms_core::api::Api;
 use ebms_core::auth::LoginRequest;
 use ebms_core::config::AppDir;
+use ebms_core::fetch::DownloadSource;
 use ebms_core::fs::{Caller, Kind, ReadOnlyFs, Trusted};
 use ebms_core::hub::Hub;
 use ebms_core::manifest::{FileEntry, FileKind, SongManifest};
@@ -51,6 +53,8 @@ struct Server {
     appends_on_download: usize,
     /// 남은 횟수만큼 플레이 다운로드를 절반만 보내고 연결을 끊는다.
     play_cuts: usize,
+    /// 켜 두면 플레이 다운로드에 캐싱 프록시 HIT 헤더(`X-Cache-Status: HIT`)를 붙인다.
+    cache_hit: bool,
     /// 켜 두면 청크 본문을 해시 목록과 다르게 망가뜨려 보낸다.
     corrupt_chart: bool,
     /// `/api/pre/tables` 응답
@@ -443,8 +447,10 @@ fn spawn_server(rt: &tokio::runtime::Runtime, state: AppState) -> String {
                         .into_response();
                 }
                 server.tickets -= 1;
+                let cache = if server.cache_hit { "HIT" } else { "MISS" };
                 let body = play_body(&mut server, song);
-                ([(header::ETAG, etag)], body).into_response()
+                ([(header::ETAG, etag), (header::HeaderName::from_static("x-cache-status"), cache.to_string())], body)
+                    .into_response()
             }),
         )
         .with_state(state);
@@ -944,6 +950,34 @@ fn pre_files_alone_and_play_files_as_whole_song() {
     }
     assert_eq!(c.play.load(Ordering::SeqCst), 1);
     assert_eq!(c.pre_file.load(Ordering::SeqCst), 2);
+
+    // 디버그용 파일 읽기 기록(색)
+    let log = env.client.fetcher.access_log();
+    let status = |name: &str| {
+        let page = log.page(0, 100, None, name);
+        assert_eq!(page.total, 1, "{name}");
+        page.entries[0].status
+    };
+    assert_eq!(status("BGM01.WAV"), AccessStatus::Triggered);
+    assert_eq!(status("bgm02.wav"), AccessStatus::Downloaded);
+    assert_eq!(status("banner.png"), AccessStatus::Downloaded);
+
+    // 디버그용 출처 기록: 프록시 MISS로 받았으니 홈서버
+    let recent = env.client.fetcher.recent_downloads();
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].source, DownloadSource::HomeServer);
+    assert!(recent[0].error.is_none());
+}
+
+#[test]
+fn proxy_cache_hit_is_recorded_as_vm_cache() {
+    let env = setup(true);
+    env.rt.block_on(env.client.sync()).unwrap();
+    let fs = env.client.fs(env.rt.handle().clone()).unwrap();
+    env.state.server().cache_hit = true;
+    read_all(&fs, &format!("{SONG}/bgm01.wav")).unwrap();
+    let recent = env.client.fetcher.recent_downloads();
+    assert_eq!(recent[0].source, DownloadSource::VmCache);
 }
 
 #[test]
@@ -1087,6 +1121,13 @@ fn no_ticket_pauses_every_song_of_the_server_across_restart() {
     let err = read_all(&fs, &format!("{SONG}/bgm01.wav")).unwrap_err();
     assert!(matches!(err, Error::NoTicket { retry_after: 30 }), "{err}");
     assert_eq!(env.state.counters.play.load(Ordering::SeqCst), 1);
+    let page = env
+        .client
+        .fetcher
+        .access_log()
+        .page(0, 10, Some(AccessStatus::Refused), "bgm01");
+    assert_eq!(page.total, 1);
+    assert!(page.entries[0].error.is_some());
 
     // 티켓은 계정 단위라 다른 곡도 서버에 묻지 않는다.
     let err = env

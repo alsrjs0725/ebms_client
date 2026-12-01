@@ -140,3 +140,25 @@ body.devtools { padding: 12px; }
 
 /* 설정 체크박스(pixeldrain 다운로드 등) */
 label.check { display: flex; align-items: center; gap: 8px; }
+
+.debug-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 8px;
+}
+.debug-table th,
+.debug-table td {
+  text-align: left;
+  padding: 4px 6px;
+  border-bottom: 1px solid rgba(127, 127, 127, 0.25);
+  word-break: break-all;
+}
+
+/* 파일 읽기 기록 색: 빨강 열지 못함, 초록 받은 뒤 열림, 노랑 다운로드를 일으킴, 회색 바로 열림 */
+.access-refused { color: #d33; }
+.access-downloaded { color: #2a2; }
+.access-triggered { color: #c90; }
+.access-local { color: #888; }
+.legend span { margin-right: 12px; font-size: 12px; }
+.pager { align-items: center; }
