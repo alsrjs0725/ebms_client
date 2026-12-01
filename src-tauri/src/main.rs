@@ -99,6 +99,7 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             commands::set_cache_limit_gb,
             commands::pixeldrain_enabled,
             commands::set_pixeldrain_enabled,
+            commands::recent_downloads,
             commands::players,
             commands::add_custom_player,
             commands::remove_custom_player,

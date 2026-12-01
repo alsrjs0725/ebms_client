@@ -351,6 +351,12 @@ pub fn pixeldrain_enabled(state: State<'_, AppState>) -> bool {
     state.hub.config().pixeldrain_enabled()
 }
 
+/// 최근 곡 다운로드와 출처(디버그용).
+#[tauri::command]
+pub fn recent_downloads(state: State<'_, AppState>) -> Vec<ebms_core::fetch::DownloadRecord> {
+    state.hub.recent_downloads()
+}
+
 #[tauri::command]
 pub fn set_pixeldrain_enabled(state: State<'_, AppState>, enabled: bool) -> CmdResult<bool> {
     state.hub.set_pixeldrain_enabled(enabled).map_err(err)?;

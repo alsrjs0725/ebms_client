@@ -640,6 +640,55 @@ $("cache-form").addEventListener("submit", (ev) => {
   });
 });
 
+const SOURCE_LABELS = {
+  vm_cache: "VM 캐시",
+  home_server: "홈서버",
+  pixeldrain: "pixeldrain",
+  failed: "실패",
+};
+
+async function refreshDownloads() {
+  const body = $("downloads-body");
+  const rows = await invoke("recent_downloads");
+  body.replaceChildren();
+  if (rows.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 7;
+    td.className = "muted";
+    td.textContent = "아직 받은 곡이 없습니다.";
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  for (const r of rows) {
+    let source = SOURCE_LABELS[r.source] ?? r.source;
+    if (r.pixeldrain_fallback) source += " (pixeldrain 실패 후)";
+    if (r.error) source += ` - ${r.error}`;
+    const cells = [
+      new Date(r.at * 1000).toLocaleTimeString(),
+      `#${r.song_id}`,
+      source,
+      r.route ?? "-",
+      `${(r.bytes / 1048576).toFixed(1)} MB`,
+      `${(r.millis / 1000).toFixed(1)}초`,
+      `${r.program} ${r.trigger}`,
+    ];
+    const tr = document.createElement("tr");
+    for (const text of cells) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+}
+
+$("downloads-refresh").addEventListener("click", () => run(null, refreshDownloads));
+$("downloads-debug").addEventListener("toggle", (ev) => {
+  if (ev.target.open) run(null, refreshDownloads);
+});
+
 async function refreshPixeldrain() {
   $("pixeldrain-enabled").checked = await invoke("pixeldrain_enabled");
 }

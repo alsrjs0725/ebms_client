@@ -649,6 +649,13 @@ impl Hub {
         Ok(())
     }
 
+    /// 최근 곡 다운로드와 출처(디버그용, 최신이 앞). 서버에 연결하지 않았으면 빈 목록.
+    pub fn recent_downloads(&self) -> Vec<crate::fetch::DownloadRecord> {
+        self.server()
+            .map(|s| s.client.fetcher.recent_downloads())
+            .unwrap_or_default()
+    }
+
     /// 캐시 한도(GB)를 바꿔 저장하고, 줄었으면 넘는 만큼 오래 안 쓴 곡부터 지운다.
     pub async fn set_cache_limit_gb(&self, gb: u64) -> Result<()> {
         if gb == 0 {

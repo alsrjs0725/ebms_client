@@ -14,13 +14,14 @@
 //!   pixeldrain이면 티켓을 먼저 쓰고 gingerrush 패키지를 받는다([`crate::pixeldrain`]).
 //!   ③ server이거나 ②로 플레이 파일을 다 채우지 못하면 서버 API로(②에서 쓴 곡은 grant 안이라 재차감 없음).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::api::{Api, MAX_RETRY_AFTER, PixeldrainMode};
@@ -55,6 +56,43 @@ pub struct Fetcher {
     pixeldrain_skip: Mutex<HashMap<u32, u64>>,
     /// 사용자 설정: pixeldrain으로 받기(기본 켜짐)
     pixeldrain_enabled: AtomicBool,
+    /// 최근 곡 다운로드와 그 출처(디버그용, 최신이 앞). 앱을 끄면 사라진다.
+    recent: Mutex<VecDeque<DownloadRecord>>,
+}
+
+/// 디버그 화면에 남기는 최근 곡 다운로드 수
+const RECENT_DOWNLOADS: usize = 50;
+
+/// 곡 zip(플레이 파일)을 실제로 받은 곳
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadSource {
+    /// VM 캐싱 프록시에 있던 것(X-Cache-Status: HIT)
+    VmCache,
+    /// 홈서버에서 받음(프록시 MISS로 캐시를 채우며, 또는 프록시 없이)
+    HomeServer,
+    /// pixeldrain(gingerrush 패키지)
+    Pixeldrain,
+    /// 받지 못함
+    Failed,
+}
+
+/// 곡 다운로드 하나의 기록(디버그용)
+#[derive(Clone, Debug, Serialize)]
+pub struct DownloadRecord {
+    pub song_id: u32,
+    /// 끝난 시각(unix 초)
+    pub at: u64,
+    pub source: DownloadSource,
+    /// 서버가 정한 경로(server/pixeldrain/busy/cached). 판정을 못 받았으면 None
+    pub route: Option<String>,
+    /// pixeldrain을 시도했다가 실패해 서버로 넘어갔으면 true
+    pub pixeldrain_fallback: bool,
+    pub bytes: u64,
+    pub millis: u64,
+    pub program: String,
+    pub trigger: String,
+    pub error: Option<String>,
 }
 
 /// pixeldrain으로 받지 못한 곡을 다시 시도하기까지(초)
@@ -92,7 +130,31 @@ impl Fetcher {
                 .ok(),
             pixeldrain_skip: Mutex::new(HashMap::new()),
             pixeldrain_enabled: AtomicBool::new(true),
+            recent: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// 최근 곡 다운로드 기록(최신이 앞).
+    pub fn recent_downloads(&self) -> Vec<DownloadRecord> {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.iter().cloned().collect()
+    }
+
+    fn record(&self, rec: DownloadRecord) {
+        info!(
+            song_id = rec.song_id,
+            source = ?rec.source,
+            route = rec.route.as_deref().unwrap_or("-"),
+            fallback = rec.pixeldrain_fallback,
+            bytes = rec.bytes,
+            millis = rec.millis,
+            program = rec.program,
+            error = rec.error.as_deref().unwrap_or(""),
+            "song download source"
+        );
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.push_front(rec);
+        recent.truncate(RECENT_DOWNLOADS);
     }
 
     /// pixeldrain 다운로드 사용자 설정을 바꾼다.
@@ -176,11 +238,39 @@ impl Fetcher {
         if self.has_all(song, |_| true) {
             return Ok(());
         }
+        let started = std::time::Instant::now();
+        let mut route = None;
+        let mut fallback = false;
+        let rec =
+            |source, route: &Option<String>, fallback, error: Option<String>| DownloadRecord {
+                song_id: song.song_id,
+                at: unix_now(),
+                source,
+                route: route.clone(),
+                pixeldrain_fallback: fallback,
+                bytes: song.zip_size,
+                millis: started.elapsed().as_millis() as u64,
+                program: program.to_string(),
+                trigger: trigger.to_string(),
+                error,
+            };
         if self.pixeldrain_due(song.song_id) {
-            match self.try_pixeldrain(song, program, trigger).await {
-                PixeldrainOutcome::Done => return Ok(()),
+            match self
+                .try_pixeldrain(song, program, trigger, &mut route)
+                .await
+            {
+                PixeldrainOutcome::Done => {
+                    self.record(rec(DownloadSource::Pixeldrain, &route, false, None));
+                    return Ok(());
+                }
                 PixeldrainOutcome::Server => {}
                 PixeldrainOutcome::Busy => {
+                    self.record(rec(
+                        DownloadSource::Failed,
+                        &route,
+                        false,
+                        Some("server busy (pixeldrain off)".into()),
+                    ));
                     warn!(
                         song_id = song.song_id,
                         program,
@@ -203,6 +293,7 @@ impl Fetcher {
                     return Err(Error::NoTicket { retry_after });
                 }
                 PixeldrainOutcome::Failed => {
+                    fallback = true;
                     let mut skip = self
                         .pixeldrain_skip
                         .lock()
@@ -224,11 +315,13 @@ impl Fetcher {
             "downloading whole song (uses a ticket)"
         );
         let tmp = self.paths.tmp_file(&format!("song_{}", song.song_id));
+        let mut cache_status = None;
         let result = async {
-            let sha = self
+            let (sha, status) = self
                 .api
                 .play_song(song.song_id, tmp.path(), song.zip_size)
                 .await?;
+            cache_status = status;
             if sha != song.zip_sha256 {
                 return Err(Error::Integrity(format!(
                     "song {}: expected {}, got {sha}",
@@ -245,6 +338,13 @@ impl Fetcher {
         .await;
         // 풀어 넣었으면 곡 zip은 필요 없다. 실패해도 지운다.
         drop(tmp);
+        let source = match (&result, cache_status.as_deref()) {
+            (Err(_), _) => DownloadSource::Failed,
+            (Ok(()), Some("HIT")) => DownloadSource::VmCache,
+            (Ok(()), _) => DownloadSource::HomeServer,
+        };
+        let error = result.as_ref().err().map(|e| e.to_string());
+        self.record(rec(source, &route, fallback, error));
         match &result {
             Ok(()) => {}
             Err(Error::NoTicket { retry_after }) => {
@@ -295,6 +395,7 @@ impl Fetcher {
         song: &SongInfo,
         program: &str,
         trigger: &str,
+        route: &mut Option<String>,
     ) -> PixeldrainOutcome {
         // 할당량 여부는 서버에 알리고, 경로는 서버가 홈서버 전송 슬롯을 보고 정한다.
         // 사용자가 pixeldrain을 껐으면 서버 일반 슬롯만 쓸 수 있다(서버가 바쁘면 받지 못함).
@@ -318,12 +419,22 @@ impl Fetcher {
             }
         };
         if source.cached {
+            *route = Some("cached".into());
             info!(song_id = song.song_id, "song zip cached on proxy");
             return PixeldrainOutcome::Server;
         }
         if source.busy {
+            *route = Some("busy".into());
             return PixeldrainOutcome::Busy;
         }
+        *route = Some(
+            if source.pixeldrain.is_empty() {
+                "server"
+            } else {
+                "pixeldrain"
+            }
+            .into(),
+        );
         let Some(pd) = self.pixeldrain.as_ref().filter(|_| quota) else {
             return PixeldrainOutcome::Server;
         };

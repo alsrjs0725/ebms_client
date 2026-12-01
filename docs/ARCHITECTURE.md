@@ -111,6 +111,7 @@ beatoraja가 파일을 읽는 시점은 두 가지다.
    1. `HEAD /api/play/song/{id}/source?sha256=<zip sha256>`로 묻는다. 캐싱 프록시(VM)에 곡 zip이 있으면 프록시가 바로 `200` + `X-Cache-Status: HIT`로 답한다(홈서버까지 가지 않음, 티켓 없음). 그러면 위 경로로 받는다(프록시 캐시에서 나감).
    2. 캐시에 없으면 서버가 홈서버 전송 슬롯(일반 2개 + 할당량 없는 사람 전용 2개)에 따라 `X-Ebms-Route: server|pixeldrain|busy`로 답한다. 클라이언트는 이 PC IP의 pixeldrain 무료 할당량(`pixeldrain.net/api/misc/rate_limits`, 24시간 약 6GB)이 곡 zip 크기 + 300MB 이상 남았는지를 `X-Ebms-Pixeldrain-Quota: 1|0`으로 알린다(설정에서 pixeldrain을 끄면 `off`, 일반 슬롯만 쓰고 다 차면 `busy`로 실패해 나중에 다시 시도). `pixeldrain`이면 `X-Ebms-Pixeldrain`(gingerrush 패키지 링크 JSON)의 7z를 받아, 매니페스트에 있는 파일만 크기·CRC가 같을 때 캐시에 넣는다(7z의 앞 폴더 이름은 무시하고 경로는 대소문자 무시). 받기 직전에 `POST /api/play/song/{id}/pixeldrain`으로 서버 다운로드와 같은 티켓 1개를 쓴다(티켓이 없으면 `429`로 서버 경로와 같이 멈춤). 플레이 파일이 모두 채워지면 끝이다.
    3. `server`이거나 패키지 내용이 EBMS 곡 zip과 달라 플레이 파일이 모자라면 위 경로로 서버에서 받는다(이미 채운 파일은 건너뜀, 2에서 티켓을 쓴 곡은 grant 안이라 다시 쓰지 않음). pixeldrain으로 받지 못한 곡은 10분 동안 다시 묻지 않는다.
+   받은 출처(VM 캐시: 곡 zip 응답 `X-Cache-Status: HIT` / 홈서버 / pixeldrain / 실패)는 곡마다 로그(`song download source`)와 설정 창 로그 칸의 "디버그: 최근 곡 다운로드 출처"(이번 실행 최근 50개)에 남는다.
    pixeldrain 요청에는 세션키를 싣지 않는다(서버 API와 다른 HTTP 클라이언트). 감속(1MiB/s) 수준으로 느려지면 멈추고 서버에서 받는다.
 3. 티켓이 없으면 서버가 `429` + `Retry-After`를 준다. 그 파일 읽기는 오류로 돌리고, `Retry-After`(최대 1시간) 동안 그 서버의 어느 곡도 플레이 다운로드를 다시 요청하지 않는다(티켓은 계정 단위). 대기 시각은 데이터 폴더에 적어 두어 재시작해도 이어진다. 알림 없이 로그에만 남긴다.
 
