@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
+use crate::access_log::{AccessStatus, in_server, key};
+
 /// 메모리에 두는 최대 개수. 넘으면 오래된 것부터 버린다.
 pub const CAPACITY: usize = 100_000;
 
@@ -24,7 +26,17 @@ pub struct OpenEntry {
     pub pid: u32,
     /// 연 프로세스의 실행 파일. 못 읽으면 None
     pub process: Option<String>,
+    /// 이 열기 뒤 읽기 판정(색). 아직 읽지 않았으면 None
+    pub status: Option<AccessStatus>,
+    /// 빨강이면 이유, 초록·노랑이면 곡을 받은 곳
+    pub note: Option<String>,
+    /// 읽기 기록과 맞출 키(곡부터, 소문자)
+    #[serde(skip)]
+    key: String,
 }
+
+/// 읽기 판정을 붙일 열기 기록을 뒤에서부터 찾는 최대 개수
+const MARK_SCAN: usize = 20_000;
 
 #[derive(Default)]
 struct Inner {
@@ -73,6 +85,7 @@ impl OpenLog {
         if e.list.len() >= CAPACITY {
             e.list.pop_front();
         }
+        let key = in_server(&path).map(key).unwrap_or_default();
         e.list.push_back(OpenEntry {
             seq,
             at_ms,
@@ -80,7 +93,46 @@ impl OpenLog {
             size,
             pid,
             process,
+            status: None,
+            note: None,
+            key,
         });
+    }
+
+    /// 읽기 판정을 그 파일의 가장 최근 열기에 붙인다. `path`는 곡부터의 경로.
+    /// `Cached`(캐시에서 읽음)는 그 곡을 받은 시각(`downloaded_at`, 유닉스 밀리초)이 열기 뒤면
+    /// 초록(열어 둔 채 받기를 기다림), 아니면 회색. 한 열기 안에서 초록·노랑은 회색으로 덮지 않는다.
+    pub fn mark(
+        &self,
+        path: &str,
+        status: AccessStatus,
+        note: Option<String>,
+        downloaded_at: Option<u64>,
+    ) {
+        if !self.enabled() {
+            return;
+        }
+        let k = key(path);
+        let mut e = self.lock();
+        let Some(entry) = e.list.iter_mut().rev().take(MARK_SCAN).find(|x| x.key == k) else {
+            return;
+        };
+        let status = match status {
+            AccessStatus::Cached if downloaded_at.is_some_and(|t| t >= entry.at_ms) => {
+                AccessStatus::Downloaded
+            }
+            AccessStatus::Cached => AccessStatus::Local,
+            s => s,
+        };
+        let keep = matches!(status, AccessStatus::Local | AccessStatus::Downloaded)
+            && matches!(
+                entry.status,
+                Some(AccessStatus::Downloaded | AccessStatus::Triggered)
+            );
+        if !keep {
+            entry.status = Some(status);
+            entry.note = note;
+        }
     }
 
     /// `after`번 뒤의 기록. 0이면 남아 있는 전부.
@@ -143,6 +195,37 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].path, "b");
         assert_eq!(got[0].process.as_deref(), Some("x.exe"));
+    }
+
+    #[test]
+    fn marks_latest_open_of_the_file() {
+        let log = OpenLog::default();
+        log.set_enabled(true);
+        add(&log, "\\srv\\Song\\bgm.wav");
+        // 열어 둔 채 곡을 받음(받은 시각이 열기 뒤) → 초록, 이어지는 캐시 읽기도 초록 유지
+        log.mark(
+            "song/BGM.wav",
+            AccessStatus::Triggered,
+            Some("홈서버".into()),
+            None,
+        );
+        log.mark("song/bgm.wav", AccessStatus::Cached, None, Some(u64::MAX));
+        assert_eq!(log.since(0)[0].status, Some(AccessStatus::Triggered));
+        // 받은 뒤 다시 열면 회색
+        add(&log, "\\srv\\Song\\bgm.wav");
+        log.mark("song/bgm.wav", AccessStatus::Cached, None, Some(0));
+        let all = log.since(0);
+        assert_eq!(all[0].status, Some(AccessStatus::Triggered));
+        assert_eq!(all[0].note.as_deref(), Some("홈서버"));
+        assert_eq!(all[1].status, Some(AccessStatus::Local));
+        // 실패는 덮어씀
+        log.mark(
+            "song/bgm.wav",
+            AccessStatus::Refused,
+            Some("no ticket".into()),
+            None,
+        );
+        assert_eq!(log.since(0)[1].status, Some(AccessStatus::Refused));
     }
 
     #[test]
