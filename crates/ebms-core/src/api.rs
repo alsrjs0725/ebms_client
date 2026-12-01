@@ -212,6 +212,46 @@ pub struct ChunkSizes {
     pub asset: BTreeMap<u32, ChunkSize>,
 }
 
+/// `/api/play/song/{id}/source`가 알려준 pixeldrain 패키지 하나.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PixeldrainPackage {
+    pub name: String,
+    pub size: u64,
+    pub url: String,
+}
+
+/// 이 PC가 pixeldrain으로 받을 수 있는지. 서버가 홈서버 전송 슬롯을 정할 때 쓴다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixeldrainMode {
+    /// 할당량이 남음: 서버 일반 슬롯이 차면 pixeldrain으로 받는다.
+    Quota,
+    /// 할당량 없음: 서버 전용 슬롯을 먼저 쓴다.
+    NoQuota,
+    /// 사용자가 pixeldrain을 끔: 서버 일반 슬롯만 쓸 수 있다(다 차면 `busy`).
+    Disabled,
+}
+
+impl PixeldrainMode {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Quota => "1",
+            Self::NoQuota => "0",
+            Self::Disabled => "off",
+        }
+    }
+}
+
+/// 곡 zip을 어디서 받을지(`HEAD /api/play/song/{id}/source`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaySource {
+    /// 캐싱 프록시(VM)에 곡 zip이 있음. 서버 API로 받으면 프록시 캐시에서 나간다.
+    pub cached: bool,
+    /// 곡 차트와 많이 겹치는 순
+    pub pixeldrain: Vec<PixeldrainPackage>,
+    /// 서버가 바빠 지금은 받을 수 없음(pixeldrain을 끈 사용자, `X-Ebms-Route: busy`).
+    pub busy: bool,
+}
+
 /// 서버 HTTP API 클라이언트. 세션키가 있으면 모든 요청에 `Authorization: Bearer`로 싣는다.
 pub struct Api {
     base: String,
@@ -529,6 +569,65 @@ impl Api {
     }
 
     // ---- 플레이 다운로드 ----
+
+    /// 곡 zip을 어디서 받을지 묻는다. 티켓을 쓰지 않는다.
+    /// 프록시 캐시에 있으면 프록시가 바로 `200 + X-Cache-Status: HIT`로 답하고, 없으면 서버가 `204`와
+    /// `X-Ebms-Pixeldrain`(JSON)으로 pixeldrain 패키지를 알려준다. 이 경로가 없는 옛 서버(404·405)는 빈 값.
+    pub async fn play_source(
+        &self,
+        song_id: u32,
+        zip_sha256: &str,
+        mode: PixeldrainMode,
+    ) -> Result<PlaySource> {
+        let path = format!("/api/play/song/{song_id}/source?sha256={zip_sha256}");
+        let resp = self
+            .request(Method::HEAD, self.url(&path))
+            .header("X-Ebms-Pixeldrain-Quota", mode.header())
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await?;
+        let header_str = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        match resp.status() {
+            StatusCode::OK => Ok(PlaySource {
+                cached: header_str("x-cache-status").is_some_and(|v| v.eq_ignore_ascii_case("HIT")),
+                ..PlaySource::default()
+            }),
+            StatusCode::NO_CONTENT => {
+                let pixeldrain = match header_str("x-ebms-pixeldrain") {
+                    Some(v) => serde_json::from_str(&v)?,
+                    None => Vec::new(),
+                };
+                let busy = header_str("x-ebms-route").is_some_and(|v| v == "busy");
+                Ok(PlaySource {
+                    cached: false,
+                    pixeldrain,
+                    busy,
+                })
+            }
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Ok(PlaySource::default()),
+            _ => self
+                .check(resp, StatusCode::NO_CONTENT)
+                .map(|_| PlaySource::default()),
+        }
+    }
+
+    /// 곡을 pixeldrain에서 받기 직전에 티켓 1개를 쓴다(서버에서 받을 때와 같은 티켓, grant 안 같은 곡은 재차감 없음).
+    /// 티켓이 없으면 `NoTicket`.
+    pub async fn claim_pixeldrain(&self, song_id: u32) -> Result<()> {
+        let resp = self
+            .request(
+                Method::POST,
+                self.url(&format!("/api/play/song/{song_id}/pixeldrain")),
+            )
+            .send()
+            .await?;
+        self.check(resp, StatusCode::NO_CONTENT).map(|_| ())
+    }
 
     /// 곡 zip 전체를 `dest`에 저장하고 sha256을 돌려준다. 서버에서 티켓 1개가 빠진다.
     /// `max`(매니페스트의 zip 크기)보다 많이 보내면 받다가 멈춘다. 0이면 상한 없음.

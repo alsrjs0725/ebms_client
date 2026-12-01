@@ -4,7 +4,7 @@
 //! 로컬 데이터는 서버 id별 폴더에 따로 두므로 다시 넣으면 그대로 쓴다.
 //!
 //! ```text
-//! <앱 데이터>/config.toml                      mount_point, extra_players, custom_players, cache_limit_gb, servers = [{id, url, name}]
+//! <앱 데이터>/config.toml                      mount_point, extra_players, custom_players, cache_limit_gb, disable_pixeldrain, servers = [{id, url, name}]
 //! <앱 데이터>/servers/<server_id>/index.sqlite  서버별 로컬 데이터 (paths::Paths)
 //! <앱 데이터>/servers/<server_id>/session       세션키 (키체인을 못 쓸 때만)
 //! <앱 데이터>/servers/<server_id>/.purge        지우다 실패한 폴더 표시 (다음에 다시 지운다)
@@ -46,6 +46,9 @@ pub struct Config {
     /// 캐시 한도(GB). 없으면 [`DEFAULT_CACHE_LIMIT_GB`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_limit_gb: Option<u64>,
+    /// pixeldrain(gingerrush 패키지) 다운로드를 끔. 기본은 켜짐([`crate::pixeldrain`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disable_pixeldrain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +72,11 @@ impl Config {
     /// 캐시 한도(GB).
     pub fn cache_limit_gb(&self) -> u64 {
         self.cache_limit_gb.unwrap_or(DEFAULT_CACHE_LIMIT_GB)
+    }
+
+    /// pixeldrain 다운로드를 쓰는지(기본 켜짐).
+    pub fn pixeldrain_enabled(&self) -> bool {
+        !self.disable_pixeldrain
     }
 
     /// 캐시 한도(바이트).

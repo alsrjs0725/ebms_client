@@ -579,6 +579,7 @@ async function refresh() {
   $("switch-hint").hidden = !server;
   await refreshDrive();
   await refreshCacheLimit();
+  await refreshPixeldrain();
   await refreshPlayers();
 }
 
@@ -636,6 +637,27 @@ $("cache-form").addEventListener("submit", (ev) => {
     $("cache-limit").blur();
     showMessage(`캐시 용량을 ${gb} GB로 바꿨습니다.`, "info");
     await refresh();
+  });
+});
+
+async function refreshPixeldrain() {
+  $("pixeldrain-enabled").checked = await invoke("pixeldrain_enabled");
+}
+
+$("pixeldrain-enabled").addEventListener("change", (ev) => {
+  const enabled = ev.target.checked;
+  run(null, async () => {
+    try {
+      await invoke("set_pixeldrain_enabled", { enabled });
+      showMessage(
+        enabled
+          ? "pixeldrain 다운로드를 켰습니다."
+          : "pixeldrain 다운로드를 껐습니다. 서버가 붐빌 때 다운로드가 밀리거나 실패할 수 있습니다.",
+        "info",
+      );
+    } finally {
+      await refreshPixeldrain();
+    }
   });
 });
 

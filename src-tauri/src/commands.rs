@@ -345,6 +345,18 @@ pub async fn set_cache_limit_gb(state: State<'_, AppState>, gb: u64) -> CmdResul
     Ok(gb)
 }
 
+/// pixeldrain 다운로드 사용 여부(기본 켜짐).
+#[tauri::command]
+pub fn pixeldrain_enabled(state: State<'_, AppState>) -> bool {
+    state.hub.config().pixeldrain_enabled()
+}
+
+#[tauri::command]
+pub fn set_pixeldrain_enabled(state: State<'_, AppState>, enabled: bool) -> CmdResult<bool> {
+    state.hub.set_pixeldrain_enabled(enabled).map_err(err)?;
+    Ok(enabled)
+}
+
 #[derive(Serialize)]
 pub struct PlayersView {
     /// 이름으로 알아보는 기본 구동기

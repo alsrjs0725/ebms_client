@@ -574,7 +574,14 @@ impl Hub {
             }),
         };
         if let Some(entry) = &config.server {
-            match open_server(&hub.dir, use_keyring, &hub.rt, entry, config.cache_limit()) {
+            match open_server(
+                &hub.dir,
+                use_keyring,
+                &hub.rt,
+                entry,
+                config.cache_limit(),
+                config.pixeldrain_enabled(),
+            ) {
                 Ok(server) => hub.insert(server),
                 Err(e) => warn!(server = %entry.name, %e, "could not open server"),
             }
@@ -629,6 +636,17 @@ impl Hub {
         self.players.set(config.players());
         state.config = config.clone();
         Ok(config)
+    }
+
+    /// pixeldrain 다운로드를 켜거나 꺼서 저장한다. 끄면 서버의 할당량 무관 슬롯에서만 받을 수 있어
+    /// 서버가 바쁠 때 다운로드가 밀리거나 실패할 수 있다.
+    pub fn set_pixeldrain_enabled(&self, enabled: bool) -> Result<()> {
+        self.update_config(|c| c.disable_pixeldrain = !enabled)?;
+        if let Some(server) = self.server() {
+            server.client.fetcher.set_pixeldrain_enabled(enabled);
+        }
+        info!(enabled, "pixeldrain download setting changed");
+        Ok(())
     }
 
     /// 캐시 한도(GB)를 바꿔 저장하고, 줄었으면 넘는 만큼 오래 안 쓴 곡부터 지운다.
@@ -686,8 +704,9 @@ impl Hub {
             let (dir, rt, entry) = (self.dir.clone(), self.rt.clone(), entry.clone());
             let use_keyring = self.use_keyring;
             let cache_limit = config.cache_limit();
+            let pixeldrain = config.pixeldrain_enabled();
             tokio::task::spawn_blocking(move || {
-                open_server(&dir, use_keyring, &rt, &entry, cache_limit)
+                open_server(&dir, use_keyring, &rt, &entry, cache_limit, pixeldrain)
             })
             .await
             .map_err(|e| Error::Other(e.to_string()))??
@@ -780,6 +799,7 @@ fn open_server(
     rt: &Handle,
     entry: &ServerEntry,
     cache_limit: u64,
+    pixeldrain: bool,
 ) -> Result<Arc<Server>> {
     dir.prepare_server_dir(entry)?;
     if entry.is_insecure() {
@@ -789,6 +809,7 @@ fn open_server(
     opts.cache_limit = cache_limit;
     opts.session = SessionStore::new(&entry.url, &dir.server_dir(entry), use_keyring).load()?;
     let client = Client::open(&opts)?;
+    client.fetcher.set_pixeldrain_enabled(pixeldrain);
     let fs = Arc::new(client.fs(rt.clone())?);
     Ok(Arc::new(Server {
         entry: entry.clone(),

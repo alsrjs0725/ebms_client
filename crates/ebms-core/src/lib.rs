@@ -9,6 +9,7 @@
 //! - [`tree`]: 가상 드라이브에 보여줄 곡/파일 트리
 //! - [`fetch`]: 요청 시 다운로드 (사전 파일은 파일 하나, 플레이 파일은 곡 zip 전체)
 //! - [`cache`]: 받은 에셋 캐시
+//! - [`pixeldrain`]: 프록시 캐시에 없는 곡을 gingerrush 패키지(pixeldrain)에서 받기
 //! - [`personal`]: 사용자가 곡에 연결한 개인 채보 (서버에 올리지 않음)
 //! - [`fs`]: OS 가상 FS 백엔드가 호출하는 읽기 전용 파일시스템
 //! - [`drive`]: 서버 이름 폴더 아래에 곡을 둔 가상 드라이브
@@ -36,6 +37,7 @@ pub mod notice;
 pub mod openlog;
 pub mod paths;
 pub mod personal;
+pub mod pixeldrain;
 pub mod players;
 pub mod preview;
 pub mod session;

@@ -17,6 +17,7 @@ reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sevenz-rust2.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 toml.workspace = true
@@ -25,5 +26,7 @@ tracing.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+# 테스트에서 7z 패키지를 만든다
+sevenz-rust2 = { workspace = true, features = ["compress", "util"] }
 axum.workspace = true
 tempfile.workspace = true
