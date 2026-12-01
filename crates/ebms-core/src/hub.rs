@@ -55,6 +55,23 @@ pub struct TableDownload {
     pub last_error: Option<String>,
 }
 
+/// 개발자 도구의 열린 파일 한 줄
+#[derive(Clone, Debug, Serialize)]
+pub struct DevtoolsEntry {
+    #[serde(flatten)]
+    pub open: crate::openlog::OpenEntry,
+    /// 읽기 판정(색). 열기만 하고 읽지 않았으면 None
+    pub status: Option<crate::access_log::AccessStatus>,
+    /// 빨강이면 이유, 초록·노랑이면 곡을 받은 곳
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DevtoolsPage {
+    pub entries: Vec<DevtoolsEntry>,
+    pub total: usize,
+}
+
 /// 곡 받기가 남겨 두는 티켓 수. 구동기가 새 곡을 바로 열 수 있게 한다.
 const TABLE_TICKET_RESERVE: u32 = 1;
 
@@ -649,39 +666,40 @@ impl Hub {
         Ok(())
     }
 
-    /// 프로그램이 열려고 한 파일 기록 한 쪽(디버그용, 최근 읽은 순). 서버에 연결하지 않았으면 빈 쪽.
-    pub fn file_access(
+    /// 개발자 도구(F12)의 열린 파일 한 쪽. 최근 것부터, 읽기 판정(색)과 함께.
+    /// `query`는 경로·프로세스, `status`는 색으로 거른다(`Some(None)`이면 읽지 않은 것만).
+    pub fn devtools_page(
         &self,
         page: usize,
         per_page: usize,
-        status: Option<crate::access_log::AccessStatus>,
         query: &str,
-    ) -> crate::access_log::AccessPage {
-        match self.server() {
-            Some(s) => s
-                .client
-                .fetcher
-                .access_log()
-                .page(page, per_page, status, query),
-            None => crate::access_log::AccessPage {
-                entries: Vec::new(),
-                total: 0,
-            },
-        }
-    }
-
-    /// 파일 읽기 기록을 비운다.
-    pub fn clear_file_access(&self) {
-        if let Some(s) = self.server() {
-            s.client.fetcher.access_log().clear();
-        }
-    }
-
-    /// 최근 곡 다운로드와 출처(디버그용, 최신이 앞). 서버에 연결하지 않았으면 빈 목록.
-    pub fn recent_downloads(&self) -> Vec<crate::fetch::DownloadRecord> {
-        self.server()
-            .map(|s| s.client.fetcher.recent_downloads())
-            .unwrap_or_default()
+        status: Option<Option<crate::access_log::AccessStatus>>,
+    ) -> DevtoolsPage {
+        let server = self.server();
+        let log = server.as_ref().map(|s| s.client.fetcher.access_log());
+        // 드라이브 경로는 `\서버\곡\파일`. 읽기 기록은 곡부터.
+        let judge = |path: &str| log?.status(crate::access_log::in_server(path)?);
+        let query = query.to_lowercase();
+        let (entries, total) = self.open_log.page(page, per_page.clamp(1, 1000), |e| {
+            let text = query.is_empty()
+                || e.path.to_lowercase().contains(&query)
+                || e.process
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&query));
+            text && status.is_none_or(|want| judge(&e.path).map(|(s, _)| s) == want)
+        });
+        let entries = entries
+            .into_iter()
+            .map(|open| {
+                let (status, note) = judge(&open.path).unzip();
+                DevtoolsEntry {
+                    open,
+                    status,
+                    note: note.flatten(),
+                }
+            })
+            .collect();
+        DevtoolsPage { entries, total }
     }
 
     /// 캐시 한도(GB)를 바꿔 저장하고, 줄었으면 넘는 만큼 오래 안 쓴 곡부터 지운다.

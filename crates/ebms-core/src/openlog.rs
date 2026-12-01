@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 
 /// 메모리에 두는 최대 개수. 넘으면 오래된 것부터 버린다.
-pub const CAPACITY: usize = 1000;
+pub const CAPACITY: usize = 100_000;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct OpenEntry {
@@ -90,6 +90,29 @@ impl OpenLog {
         e.list.iter().skip(skip).cloned().collect()
     }
 
+    /// 최근 것부터 `filter`에 맞는 기록의 `page`(0부터)쪽과 맞는 전체 수.
+    pub fn page(
+        &self,
+        page: usize,
+        per_page: usize,
+        mut filter: impl FnMut(&OpenEntry) -> bool,
+    ) -> (Vec<OpenEntry>, usize) {
+        let e = self.lock();
+        let start = page.saturating_mul(per_page);
+        let mut total = 0;
+        let mut out = Vec::new();
+        for x in e.list.iter().rev() {
+            if !filter(x) {
+                continue;
+            }
+            if total >= start && out.len() < per_page {
+                out.push(x.clone());
+            }
+            total += 1;
+        }
+        (out, total)
+    }
+
     pub fn clear(&self) {
         self.lock().list.clear();
     }
@@ -134,7 +157,13 @@ mod tests {
         assert_eq!(all[0].path, "5");
         assert_eq!(all[0].seq, 6);
         let tail = log.since(CAPACITY as u64 + 3);
-        assert_eq!(tail.iter().map(|e| e.seq).collect::<Vec<_>>(), [1004, 1005]);
+        assert_eq!(
+            tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            [CAPACITY as u64 + 4, CAPACITY as u64 + 5]
+        );
+        let (page, total) = log.page(1, 2, |e| e.path.ends_with('7'));
+        assert_eq!(total, CAPACITY / 10);
+        assert_eq!(page[0].path, (CAPACITY - 23).to_string());
         log.clear();
         assert!(log.since(0).is_empty());
         add(&log, "next");

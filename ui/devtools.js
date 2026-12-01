@@ -1,17 +1,15 @@
-// 개발자 도구 창. 가상 드라이브에서 열린 파일을 최근 것부터 보여준다.
+// 개발자 도구 창. 가상 드라이브에서 열린 파일을 최근 것부터, 읽기 판정 색과 함께 보여준다.
 // 경로·프로세스 이름은 textContent로만 넣는다.
 "use strict";
 
 const { invoke } = window.__TAURI__.core;
 const $ = (id) => document.getElementById(id);
 
-const POLL_MS = 500;
-const MAX_ROWS = 1000;
+const POLL_MS = 1000;
+const PER_PAGE = 200;
 
-/** 마지막으로 받은 번호 */
-let lastSeq = 0;
-/** 받은 기록. 최근 것이 뒤 */
-let entries = [];
+/** 보고 있는 쪽(0부터) */
+let page = 0;
 
 function bytes(n) {
   const units = ["B", "KB", "MB", "GB"];
@@ -35,18 +33,15 @@ function processName(path) {
   return path.split(/[\\/]/).pop();
 }
 
-function matches(e, q) {
-  if (!q) return true;
-  return e.path.toLowerCase().includes(q) || (e.process ?? "").toLowerCase().includes(q);
-}
-
 function row(e) {
   const tr = document.createElement("tr");
+  if (e.status) tr.className = `access-${e.status}`;
   const cells = [
     timeText(e.at_ms),
     `${processName(e.process)} (${e.pid})`,
     e.path,
     bytes(e.size),
+    e.note ?? "",
   ];
   for (const text of cells) {
     const td = document.createElement("td");
@@ -55,32 +50,60 @@ function row(e) {
   }
   tr.children[1].title = e.process ?? "";
   tr.children[2].title = e.path;
+  tr.children[4].title = e.note ?? "";
   return tr;
 }
 
-function render() {
-  const q = $("filter").value.trim().toLowerCase();
-  const shown = entries.filter((e) => matches(e, q));
-  const body = $("rows");
-  body.replaceChildren(...shown.slice().reverse().map(row));
-  $("count").textContent = q ? `${shown.length} / ${entries.length}` : `${entries.length}`;
+async function load() {
+  const res = await invoke("devtools_page", {
+    page,
+    perPage: PER_PAGE,
+    query: $("filter").value.trim(),
+    status: $("status").value,
+  });
+  const pages = Math.max(1, Math.ceil(res.total / PER_PAGE));
+  if (page >= pages && page > 0) {
+    page = pages - 1;
+    return load();
+  }
+  $("rows").replaceChildren(...res.entries.map(row));
+  $("count").textContent = `${page + 1} / ${pages}쪽 (${res.total.toLocaleString()}개)`;
+  $("prev").disabled = page === 0;
+  $("next").disabled = page + 1 >= pages;
 }
 
-async function poll() {
-  if ($("pause").checked) return;
-  const fresh = await invoke("devtools_opens", { after: lastSeq });
-  if (fresh.length === 0) return;
-  lastSeq = fresh[fresh.length - 1].seq;
-  entries = entries.concat(fresh).slice(-MAX_ROWS);
-  render();
+function reload() {
+  load().catch(() => {});
 }
 
-$("filter").addEventListener("input", render);
+let filterTimer;
+$("filter").addEventListener("input", () => {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => {
+    page = 0;
+    reload();
+  }, 250);
+});
+$("status").addEventListener("change", () => {
+  page = 0;
+  reload();
+});
+$("prev").addEventListener("click", () => {
+  page = Math.max(0, page - 1);
+  reload();
+});
+$("next").addEventListener("click", () => {
+  page += 1;
+  reload();
+});
 $("clear").addEventListener("click", async () => {
   await invoke("devtools_clear");
-  entries = [];
-  render();
+  page = 0;
+  reload();
 });
 
-render();
-setInterval(() => poll().catch(() => {}), POLL_MS);
+reload();
+// 앞쪽을 보고 있을 때만 따라간다(뒤쪽을 넘겨 보는 동안 줄이 밀리지 않게).
+setInterval(() => {
+  if (!$("pause").checked && page === 0) reload();
+}, POLL_MS);

@@ -1,9 +1,10 @@
 //! 숨은 개발자 도구 창. 설정 창에서 F12를 누를 때만 열린다 (화면에 여는 버튼은 없다).
 //!
-//! 가상 드라이브에서 열리는 파일을 실시간으로 보여준다. 기록은 이 창이 떠 있는 동안만 쌓이고
+//! 가상 드라이브에서 열리는 파일을 실시간으로, 읽기 판정(색)과 함께 보여준다. 기록은 이 창이 떠 있는 동안만 쌓이고
 //! 최근 [`ebms_core::openlog::CAPACITY`]개만 메모리에 둔다.
 
-use ebms_core::openlog::OpenEntry;
+use ebms_core::access_log::AccessStatus;
+use ebms_core::hub::DevtoolsPage;
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::AppState;
@@ -41,10 +42,26 @@ pub fn on_closed(app: &AppHandle) {
     app.state::<AppState>().hub.open_log().set_enabled(false);
 }
 
-/// `after`번 뒤에 열린 파일
+/// 열린 파일 한 쪽(최근 것부터, 읽기 판정 색과 함께).
+/// `status`: 빈 값이면 전체, `unread`면 열기만 한 것, 그 밖에는 색(refused·downloaded·triggered·local).
 #[tauri::command]
-pub fn devtools_opens(state: State<'_, AppState>, after: u64) -> Vec<OpenEntry> {
-    state.hub.open_log().since(after)
+pub fn devtools_page(
+    state: State<'_, AppState>,
+    page: usize,
+    per_page: usize,
+    query: String,
+    status: String,
+) -> Result<DevtoolsPage, String> {
+    let status = match status.as_str() {
+        "" => None,
+        "unread" => Some(None),
+        "refused" => Some(Some(AccessStatus::Refused)),
+        "downloaded" => Some(Some(AccessStatus::Downloaded)),
+        "triggered" => Some(Some(AccessStatus::Triggered)),
+        "local" => Some(Some(AccessStatus::Local)),
+        s => return Err(format!("unknown status: {s}")),
+    };
+    Ok(state.hub.devtools_page(page, per_page, &query, status))
 }
 
 #[tauri::command]

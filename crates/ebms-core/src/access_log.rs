@@ -1,9 +1,9 @@
-//! 디버그용 파일 읽기 기록. 프로그램이 가상 드라이브에서 열려고 한 파일마다 한 줄을 남겨,
-//! 로그를 뒤지지 않고 설정 창에서 어떤 파일이 어떻게 열렸는지 본다. 앱을 끄면 사라진다.
+//! 디버그용 파일 읽기 기록. 프로그램이 가상 드라이브에서 읽으려 한 파일마다 마지막 판정을 남겨,
+//! 개발자 도구(F12)의 열린 파일 목록을 색으로 나눈다. 앱을 끄면 사라진다.
 //!
 //! 같은 파일의 잇단 읽기(조각 읽기)는 한 줄로 합치고 마지막 시각·횟수만 바꾼다.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -60,13 +60,28 @@ struct Inner {
     /// 순번 → 경로. 마지막으로 읽은 순서
     order: BTreeMap<u64, String>,
     next: u64,
-    /// 이번 실행에서 곡 zip을 받은 곡
-    downloaded: HashSet<u32>,
+    /// 이번 실행에서 곡 zip을 받은 곡과 받은 곳(VM 캐시/홈서버/pixeldrain)
+    downloaded: HashMap<u32, String>,
 }
 
 #[derive(Default)]
 pub struct AccessLog {
     inner: Mutex<Inner>,
+}
+
+/// 경로를 기록 키로 바꾼다. 구분자는 `/`, 대소문자 무시(Windows 드라이브는 대소문자를 가리지 않음).
+pub fn key(path: &str) -> String {
+    path.trim_start_matches(['/', '\\'])
+        .replace('\\', "/")
+        .to_lowercase()
+}
+
+/// 드라이브 경로(`\\서버\\곡\\파일`)에서 서버 폴더를 뺀 곡부터의 경로.
+pub fn in_server(drive_path: &str) -> Option<&str> {
+    drive_path
+        .trim_start_matches(['\\', '/'])
+        .split_once(['\\', '/'])
+        .map(|(_, rest)| rest)
 }
 
 fn now_ms() -> u64 {
@@ -80,7 +95,13 @@ impl AccessLog {
     /// 곡 zip을 받았다. 이 곡의 파일을 처음 열면 캐시에서 열려도 초록(받은 뒤 열림)으로 남긴다.
     pub fn mark_downloaded(&self, song_id: u32) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.downloaded.insert(song_id);
+        inner.downloaded.entry(song_id).or_default();
+    }
+
+    /// 곡 zip을 받은 곳을 남긴다(초록·노랑 줄에 같이 보여준다).
+    pub fn set_source(&self, song_id: u32, source: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.downloaded.insert(song_id, source.to_string());
     }
 
     pub fn record(
@@ -105,13 +126,16 @@ impl AccessLog {
     ) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let status = match status {
-            AccessStatus::Cached if inner.downloaded.contains(&song_id) => AccessStatus::Downloaded,
+            AccessStatus::Cached if inner.downloaded.contains_key(&song_id) => {
+                AccessStatus::Downloaded
+            }
             AccessStatus::Cached => AccessStatus::Local,
             s => s,
         };
         let seq = inner.next;
         inner.next += 1;
-        let old = inner.entries.remove(path);
+        let k = key(path);
+        let old = inner.entries.remove(&k);
         let entry = match old {
             Some((old_seq, mut e)) => {
                 inner.order.remove(&old_seq);
@@ -138,14 +162,30 @@ impl AccessLog {
                 error,
             },
         };
-        inner.order.insert(seq, path.to_string());
-        inner.entries.insert(path.to_string(), (seq, entry));
+        inner.order.insert(seq, k.clone());
+        inner.entries.insert(k, (seq, entry));
         while inner.entries.len() > MAX_ENTRIES {
             let Some((_, oldest)) = inner.order.pop_first() else {
                 break;
             };
             inner.entries.remove(&oldest);
         }
+    }
+
+    /// 경로(가상 드라이브 안, 곡 폴더부터)의 마지막 판정과 이유.
+    /// 초록·노랑이면 이유 대신 곡을 받은 곳.
+    pub fn status(&self, path: &str) -> Option<(AccessStatus, Option<String>)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, e) = inner.entries.get(&key(path))?;
+        let note = match e.status {
+            AccessStatus::Downloaded | AccessStatus::Triggered => inner
+                .downloaded
+                .get(&e.song_id)
+                .filter(|s| !s.is_empty())
+                .cloned(),
+            _ => e.error.clone(),
+        };
+        Some((e.status, note))
     }
 
     /// 최근 읽은 순으로 `page`(0부터)쪽. `status`를 주면 그 색만, `query`를 주면 경로·프로그램에 든 줄만.
@@ -218,6 +258,16 @@ mod tests {
         assert_eq!(p.total, 1);
         assert_eq!(p.entries[0].error.as_deref(), Some("no ticket"));
         assert_eq!(log.page(0, 10, None, "C.BMS").total, 1);
+        assert_eq!(log.status("A\\BGM.WAV").map(|s| s.0), Some(Triggered));
+    }
+
+    #[test]
+    fn drive_path_matches_tree_path() {
+        let log = AccessLog::default();
+        log.record_at("곡/Sub/BGM.wav", 1, "p", Triggered, None, 1);
+        let inner = in_server("\\서버\\곡\\sub\\bgm.WAV").unwrap();
+        assert_eq!(log.status(inner).map(|s| s.0), Some(Triggered));
+        assert_eq!(in_server("\\서버"), None);
     }
 
     #[test]
