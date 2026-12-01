@@ -351,6 +351,23 @@ pub fn pixeldrain_enabled(state: State<'_, AppState>) -> bool {
     state.hub.config().pixeldrain_enabled()
 }
 
+/// 프로그램이 열려고 한 파일 기록 한 쪽(디버그용).
+#[tauri::command]
+pub fn file_access(
+    state: State<'_, AppState>,
+    page: usize,
+    per_page: usize,
+    status: Option<ebms_core::access_log::AccessStatus>,
+    query: String,
+) -> ebms_core::access_log::AccessPage {
+    state.hub.file_access(page, per_page, status, &query)
+}
+
+#[tauri::command]
+pub fn clear_file_access(state: State<'_, AppState>) {
+    state.hub.clear_file_access();
+}
+
 /// 최근 곡 다운로드와 출처(디버그용).
 #[tauri::command]
 pub fn recent_downloads(state: State<'_, AppState>) -> Vec<ebms_core::fetch::DownloadRecord> {

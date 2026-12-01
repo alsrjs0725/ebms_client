@@ -640,6 +640,74 @@ $("cache-form").addEventListener("submit", (ev) => {
   });
 });
 
+const ACCESS_PER_PAGE = 200;
+let accessPage = 0;
+
+async function refreshAccess() {
+  const status = $("access-status").value || null;
+  const query = $("access-query").value.trim();
+  const res = await invoke("file_access", { page: accessPage, perPage: ACCESS_PER_PAGE, status, query });
+  const pages = Math.max(1, Math.ceil(res.total / ACCESS_PER_PAGE));
+  if (accessPage >= pages && accessPage > 0) {
+    accessPage = pages - 1;
+    return refreshAccess();
+  }
+  const body = $("access-body");
+  body.replaceChildren();
+  for (const e of res.entries) {
+    const tr = document.createElement("tr");
+    tr.className = `access-${e.status}`;
+    const cells = [
+      new Date(e.last_at).toLocaleTimeString(),
+      e.path,
+      e.program,
+      String(e.reads),
+      e.error ?? "",
+    ];
+    for (const text of cells) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.append(td);
+    }
+    body.append(tr);
+  }
+  $("access-page").textContent = `${accessPage + 1} / ${pages}쪽 (${res.total.toLocaleString()}개)`;
+  $("access-prev").disabled = accessPage === 0;
+  $("access-next").disabled = accessPage + 1 >= pages;
+}
+
+$("access-debug").addEventListener("toggle", (ev) => {
+  if (ev.target.open) run(null, refreshAccess);
+});
+$("access-refresh").addEventListener("click", () => run(null, refreshAccess));
+$("access-status").addEventListener("change", () => {
+  accessPage = 0;
+  run(null, refreshAccess);
+});
+let accessSearchTimer;
+$("access-query").addEventListener("input", () => {
+  clearTimeout(accessSearchTimer);
+  accessSearchTimer = setTimeout(() => {
+    accessPage = 0;
+    run(null, refreshAccess);
+  }, 300);
+});
+$("access-prev").addEventListener("click", () => {
+  accessPage = Math.max(0, accessPage - 1);
+  run(null, refreshAccess);
+});
+$("access-next").addEventListener("click", () => {
+  accessPage += 1;
+  run(null, refreshAccess);
+});
+$("access-clear").addEventListener("click", () =>
+  run(null, async () => {
+    await invoke("clear_file_access");
+    accessPage = 0;
+    await refreshAccess();
+  }),
+);
+
 const SOURCE_LABELS = {
   vm_cache: "VM 캐시",
   home_server: "홈서버",

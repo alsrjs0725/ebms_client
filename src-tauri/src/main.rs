@@ -100,6 +100,8 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             commands::pixeldrain_enabled,
             commands::set_pixeldrain_enabled,
             commands::recent_downloads,
+            commands::file_access,
+            commands::clear_file_access,
             commands::players,
             commands::add_custom_player,
             commands::remove_custom_player,

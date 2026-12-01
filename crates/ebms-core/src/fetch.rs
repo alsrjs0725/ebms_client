@@ -24,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tracing::{info, warn};
 
+use crate::access_log::{AccessLog, AccessStatus};
 use crate::api::{Api, MAX_RETRY_AFTER, PixeldrainMode};
 use crate::cache::Cache;
 use crate::fs::Caller;
@@ -58,10 +59,12 @@ pub struct Fetcher {
     pixeldrain_enabled: AtomicBool,
     /// 최근 곡 다운로드와 그 출처(디버그용, 최신이 앞). 앱을 끄면 사라진다.
     recent: Mutex<VecDeque<DownloadRecord>>,
+    /// 프로그램이 열려고 한 파일 기록(디버그용)
+    access_log: AccessLog,
 }
 
 /// 디버그 화면에 남기는 최근 곡 다운로드 수
-const RECENT_DOWNLOADS: usize = 50;
+const RECENT_DOWNLOADS: usize = 1000;
 
 /// 곡 zip(플레이 파일)을 실제로 받은 곳
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -131,7 +134,13 @@ impl Fetcher {
             pixeldrain_skip: Mutex::new(HashMap::new()),
             pixeldrain_enabled: AtomicBool::new(true),
             recent: Mutex::new(VecDeque::new()),
+            access_log: AccessLog::default(),
         }
+    }
+
+    /// 프로그램이 열려고 한 파일 기록(디버그용).
+    pub fn access_log(&self) -> &AccessLog {
+        &self.access_log
     }
 
     /// 최근 곡 다운로드 기록(최신이 앞).
@@ -180,8 +189,20 @@ impl Fetcher {
         entry: &FileEntry,
         caller: &dyn Caller,
     ) -> Result<PathBuf> {
+        self.ensure_status(song, entry, caller)
+            .await
+            .map(|(p, _)| p)
+    }
+
+    /// [`Self::ensure`]와 같고, 어떻게 열렸는지(디버그 기록의 색)도 돌려준다.
+    pub async fn ensure_status(
+        &self,
+        song: &SongInfo,
+        entry: &FileEntry,
+        caller: &dyn Caller,
+    ) -> Result<(PathBuf, AccessStatus)> {
         if let Some(p) = self.cache.get(song.song_id, &entry.path, entry.size)? {
-            return Ok(p);
+            return Ok((p, AccessStatus::Cached));
         }
 
         if entry.kind == FileKind::Play {
@@ -200,10 +221,19 @@ impl Fetcher {
                 }
                 return Err(Error::NotPlayer { program });
             }
-            self.ensure_song(song, &caller.name(), &entry.path).await?;
+            let triggered = self
+                .download_song(song, &caller.name(), &entry.path)
+                .await?;
+            self.access_log.mark_downloaded(song.song_id);
+            let status = if triggered {
+                AccessStatus::Triggered
+            } else {
+                AccessStatus::Downloaded
+            };
             return self
                 .cache
                 .get(song.song_id, &entry.path, entry.size)?
+                .map(|p| (p, status))
                 .ok_or_else(|| {
                     Error::Integrity(format!(
                         "song {}: {} not in song zip",
@@ -215,7 +245,7 @@ impl Fetcher {
         let lock = self.lock(Key::File(song.song_id, entry.offset));
         let _guard = lock.lock().await;
         if let Some(p) = self.cache.get(song.song_id, &entry.path, entry.size)? {
-            return Ok(p);
+            return Ok((p, AccessStatus::Downloaded));
         }
         let data = self
             .api
@@ -226,17 +256,22 @@ impl Fetcher {
             .cache
             .put(song.song_id, &song.zip_sha256, &entry.path, &data)?;
         self.evict_in_background();
-        Ok(path)
+        Ok((path, AccessStatus::Downloaded))
     }
 
     /// 곡 zip 전체를 받아 모든 파일을 캐시에 넣는다.
     /// `program`(요청 프로그램)과 `trigger`(다운로드를 일으킨 곡 안 파일 경로)는 로그용.
     pub async fn ensure_song(&self, song: &SongInfo, program: &str, trigger: &str) -> Result<()> {
+        self.download_song(song, program, trigger).await.map(|_| ())
+    }
+
+    /// [`Self::ensure_song`]. 이 호출이 곡을 받았으면 true, 이미 있었으면(다른 읽기가 받는 동안 기다림 포함) false.
+    async fn download_song(&self, song: &SongInfo, program: &str, trigger: &str) -> Result<bool> {
         self.check_backoff()?;
         let lock = self.lock(Key::Song(song.song_id));
         let _guard = lock.lock().await;
         if self.has_all(song, |_| true) {
-            return Ok(());
+            return Ok(false);
         }
         let started = std::time::Instant::now();
         let mut route = None;
@@ -261,7 +296,7 @@ impl Fetcher {
             {
                 PixeldrainOutcome::Done => {
                     self.record(rec(DownloadSource::Pixeldrain, &route, false, None));
-                    return Ok(());
+                    return Ok(true);
                 }
                 PixeldrainOutcome::Server => {}
                 PixeldrainOutcome::Busy => {
@@ -368,7 +403,7 @@ impl Fetcher {
         }
         result?;
         self.evict_in_background();
-        Ok(())
+        Ok(true)
     }
 
     fn pixeldrain_due(&self, song_id: u32) -> bool {

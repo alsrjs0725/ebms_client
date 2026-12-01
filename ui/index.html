@@ -71,9 +71,40 @@
       <div class="actions">
         <button id="open-logs" class="secondary">로그 폴더 열기</button>
       </div>
+      <details id="access-debug">
+        <summary>디버그: 파일 읽기 기록</summary>
+        <p class="muted">이번 실행에서 프로그램이 가상 드라이브에서 열려고 한 파일입니다(최근 읽은 순, 최대 10만 개). 같은 파일의 잇단 읽기는 한 줄로 합칩니다.</p>
+        <p class="legend">
+          <span class="access-refused">■ 열지 못함</span>
+          <span class="access-downloaded">■ 받은 뒤 열림</span>
+          <span class="access-triggered">■ 다운로드를 일으킴</span>
+          <span class="access-local">■ 바로 열림(캐시·차트·사전 청크)</span>
+        </p>
+        <div class="actions">
+          <select id="access-status">
+            <option value="">전체</option>
+            <option value="refused">열지 못함</option>
+            <option value="downloaded">받은 뒤 열림</option>
+            <option value="triggered">다운로드를 일으킴</option>
+            <option value="local">바로 열림</option>
+          </select>
+          <input id="access-query" type="search" placeholder="경로·프로그램 검색">
+          <button id="access-refresh" class="secondary">새로고침</button>
+          <button id="access-clear" class="secondary">비우기</button>
+        </div>
+        <table class="debug-table">
+          <thead><tr><th>마지막 시각</th><th>경로</th><th>프로그램</th><th>읽기</th><th>이유</th></tr></thead>
+          <tbody id="access-body"></tbody>
+        </table>
+        <div class="actions pager">
+          <button id="access-prev" class="secondary">이전</button>
+          <span id="access-page" class="muted"></span>
+          <button id="access-next" class="secondary">다음</button>
+        </div>
+      </details>
       <details id="downloads-debug">
         <summary>디버그: 최근 곡 다운로드 출처</summary>
-        <p class="muted">이번 실행에서 받은 곡 zip(키음·BGA)의 출처입니다. 최근 50개, 최신이 위. 로그에도 "song download source"로 남습니다.</p>
+        <p class="muted">이번 실행에서 받은 곡 zip(키음·BGA)의 출처입니다. 최근 1000개, 최신이 위. 로그에도 "song download source"로 남습니다.</p>
         <div class="actions"><button id="downloads-refresh" class="secondary">새로고침</button></div>
         <table class="debug-table">
           <thead><tr><th>시각</th><th>곡</th><th>출처</th><th>서버 판정</th><th>크기</th><th>걸린 시간</th><th>요청</th></tr></thead>
