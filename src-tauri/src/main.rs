@@ -97,6 +97,8 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             commands::pending_download,
             commands::cache_limit_gb,
             commands::set_cache_limit_gb,
+            commands::pixeldrain_enabled,
+            commands::set_pixeldrain_enabled,
             commands::players,
             commands::add_custom_player,
             commands::remove_custom_player,
