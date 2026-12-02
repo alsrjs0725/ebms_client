@@ -9,6 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::openlog::OpenLog;
+
 /// 남기는 파일 수. 넘으면 가장 오래 안 읽은 줄부터 지운다(줄당 수백 바이트, 최대 수십 MB).
 pub const MAX_ENTRIES: usize = 100_000;
 
@@ -60,13 +62,15 @@ struct Inner {
     /// 순번 → 경로. 마지막으로 읽은 순서
     order: BTreeMap<u64, String>,
     next: u64,
-    /// 이번 실행에서 곡 zip을 받은 곡과 받은 곳(VM 캐시/홈서버/pixeldrain)
-    downloaded: HashMap<u32, String>,
+    /// 이번 실행에서 곡 zip을 받은 곡: (받은 시각 유닉스 밀리초, 받은 곳 VM 캐시/홈서버/pixeldrain)
+    downloaded: HashMap<u32, (u64, String)>,
 }
 
 #[derive(Default)]
 pub struct AccessLog {
     inner: Mutex<Inner>,
+    /// 개발자 도구의 열기 기록. 붙어 있으면 읽기 판정을 그 열기 줄에도 남긴다.
+    open_log: Mutex<Option<OpenLog>>,
 }
 
 /// 경로를 기록 키로 바꾼다. 구분자는 `/`, 대소문자 무시(Windows 드라이브는 대소문자를 가리지 않음).
@@ -95,13 +99,23 @@ impl AccessLog {
     /// 곡 zip을 받았다. 이 곡의 파일을 처음 열면 캐시에서 열려도 초록(받은 뒤 열림)으로 남긴다.
     pub fn mark_downloaded(&self, song_id: u32) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.downloaded.entry(song_id).or_default();
+        inner
+            .downloaded
+            .entry(song_id)
+            .or_insert_with(|| (now_ms(), String::new()));
     }
 
     /// 곡 zip을 받은 곳을 남긴다(초록·노랑 줄에 같이 보여준다).
     pub fn set_source(&self, song_id: u32, source: &str) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.downloaded.insert(song_id, source.to_string());
+        inner
+            .downloaded
+            .insert(song_id, (now_ms(), source.to_string()));
+    }
+
+    /// 개발자 도구의 열기 기록을 붙인다.
+    pub fn attach(&self, open_log: OpenLog) {
+        *self.open_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(open_log);
     }
 
     pub fn record(
@@ -112,6 +126,27 @@ impl AccessLog {
         status: AccessStatus,
         error: Option<String>,
     ) {
+        let open_log = self
+            .open_log
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|l| l.enabled());
+        if let Some(open_log) = open_log {
+            let (downloaded_at, source) = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner
+                    .downloaded
+                    .get(&song_id)
+                    .map(|(at, s)| (Some(*at), Some(s.clone()).filter(|s| !s.is_empty())))
+                    .unwrap_or_default()
+            };
+            let note = match status {
+                AccessStatus::Refused => error.clone(),
+                _ => source,
+            };
+            open_log.mark(path, status, note, downloaded_at);
+        }
         self.record_at(path, song_id, program, status, error, now_ms());
     }
 
@@ -181,8 +216,8 @@ impl AccessLog {
             AccessStatus::Downloaded | AccessStatus::Triggered => inner
                 .downloaded
                 .get(&e.song_id)
-                .filter(|s| !s.is_empty())
-                .cloned(),
+                .map(|(_, s)| s.clone())
+                .filter(|s| !s.is_empty()),
             _ => e.error.clone(),
         };
         Some((e.status, note))

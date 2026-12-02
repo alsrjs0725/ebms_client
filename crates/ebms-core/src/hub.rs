@@ -55,20 +55,9 @@ pub struct TableDownload {
     pub last_error: Option<String>,
 }
 
-/// 개발자 도구의 열린 파일 한 줄
-#[derive(Clone, Debug, Serialize)]
-pub struct DevtoolsEntry {
-    #[serde(flatten)]
-    pub open: crate::openlog::OpenEntry,
-    /// 읽기 판정(색). 열기만 하고 읽지 않았으면 None
-    pub status: Option<crate::access_log::AccessStatus>,
-    /// 빨강이면 이유, 초록·노랑이면 곡을 받은 곳
-    pub note: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize)]
 pub struct DevtoolsPage {
-    pub entries: Vec<DevtoolsEntry>,
+    pub entries: Vec<crate::openlog::OpenEntry>,
     pub total: usize,
 }
 
@@ -598,6 +587,7 @@ impl Hub {
                 entry,
                 config.cache_limit(),
                 config.pixeldrain_enabled(),
+                &hub.open_log,
             ) {
                 Ok(server) => hub.insert(server),
                 Err(e) => warn!(server = %entry.name, %e, "could not open server"),
@@ -675,10 +665,6 @@ impl Hub {
         query: &str,
         status: Option<Option<crate::access_log::AccessStatus>>,
     ) -> DevtoolsPage {
-        let server = self.server();
-        let log = server.as_ref().map(|s| s.client.fetcher.access_log());
-        // 드라이브 경로는 `\서버\곡\파일`. 읽기 기록은 곡부터.
-        let judge = |path: &str| log?.status(crate::access_log::in_server(path)?);
         let query = query.to_lowercase();
         let (entries, total) = self.open_log.page(page, per_page.clamp(1, 1000), |e| {
             let text = query.is_empty()
@@ -686,19 +672,8 @@ impl Hub {
                 || e.process
                     .as_deref()
                     .is_some_and(|p| p.to_lowercase().contains(&query));
-            text && status.is_none_or(|want| judge(&e.path).map(|(s, _)| s) == want)
+            text && status.is_none_or(|want| e.status == want)
         });
-        let entries = entries
-            .into_iter()
-            .map(|open| {
-                let (status, note) = judge(&open.path).unzip();
-                DevtoolsEntry {
-                    open,
-                    status,
-                    note: note.flatten(),
-                }
-            })
-            .collect();
         DevtoolsPage { entries, total }
     }
 
@@ -758,8 +733,17 @@ impl Hub {
             let use_keyring = self.use_keyring;
             let cache_limit = config.cache_limit();
             let pixeldrain = config.pixeldrain_enabled();
+            let open_log = self.open_log.clone();
             tokio::task::spawn_blocking(move || {
-                open_server(&dir, use_keyring, &rt, &entry, cache_limit, pixeldrain)
+                open_server(
+                    &dir,
+                    use_keyring,
+                    &rt,
+                    &entry,
+                    cache_limit,
+                    pixeldrain,
+                    &open_log,
+                )
             })
             .await
             .map_err(|e| Error::Other(e.to_string()))??
@@ -853,6 +837,7 @@ fn open_server(
     entry: &ServerEntry,
     cache_limit: u64,
     pixeldrain: bool,
+    open_log: &OpenLog,
 ) -> Result<Arc<Server>> {
     dir.prepare_server_dir(entry)?;
     if entry.is_insecure() {
@@ -863,6 +848,7 @@ fn open_server(
     opts.session = SessionStore::new(&entry.url, &dir.server_dir(entry), use_keyring).load()?;
     let client = Client::open(&opts)?;
     client.fetcher.set_pixeldrain_enabled(pixeldrain);
+    client.fetcher.access_log().attach(open_log.clone());
     let fs = Arc::new(client.fs(rt.clone())?);
     Ok(Arc::new(Server {
         entry: entry.clone(),
