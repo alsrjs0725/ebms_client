@@ -30,7 +30,7 @@ cargo run -p ebms-app   # 설정 창을 열고, 창을 닫으면 종료
 
 다른 서버(예: stage)로 바꾸려면 지금 서버를 삭제한 뒤 추가합니다. 로컬 데이터는 서버별 폴더에 따로 있어, 남겨 두면 다시 추가할 때 그대로 씁니다.
 
-켜질 때 GitHub Releases의 최신 정식 릴리스(사전 릴리스 `stage` 제외)를 확인해, 지금보다 새 버전이면 업데이트할지 묻는 창을 띄웁니다. "업데이트"를 누르면 `ebms-windows-x64.zip`을 받아(GitHub가 준 SHA-256으로 확인) 실행 파일 폴더의 파일만 바꾸고 다시 시작합니다. 실행 파일 옆 `data` 폴더는 건드리지 않습니다. 실행 중인 exe는 `*.old`로 비켜 두었다가 다음 실행 때 지웁니다. 새 버전을 배포하려면 `Cargo.toml`의 workspace 버전을 올려 release에 병합합니다. 개발 빌드(debug)에서는 확인하지 않습니다.
+켜질 때 GitHub Releases의 최신 정식 릴리스(사전 릴리스 `stage` 제외)를 확인해, 지금보다 새 버전이면 업데이트할지 묻는 창을 띄웁니다. "업데이트"를 누르면 `ebms-windows-x64.exe`를 받아(GitHub가 준 SHA-256으로 확인) 지금 실행 중인 exe만 바꾸고 다시 시작합니다(exe 이름을 바꿨어도 그 이름 그대로). 실행 파일 옆 `data` 폴더는 건드리지 않습니다. 실행 중인 exe는 `*.old`로 비켜 두었다가 다음 실행 때 지웁니다. 새 버전을 배포하려면 `Cargo.toml`의 workspace 버전을 올려 release에 병합합니다. 개발 빌드(debug)에서는 확인하지 않습니다.
 
 ## 지원 플랫폼
 
@@ -40,7 +40,7 @@ Windows 마운트에는 [WinFsp](https://winfsp.dev/rel/) 설치가 필요합니
 
 ## 릴리스
 
-`develop` → `stage` → `release` 순서로 병합합니다. `stage`에 병합하면 [Releases](https://github.com/alsrjs0725/ebms_client/releases)의 사전 릴리스 `stage`가 새 빌드로 바뀌고, `release`에 병합하면 정식 릴리스 `v<버전>`이 만들어집니다(Windows `.zip`, 실행 파일은 `ebms-app.exe`만). 정식 릴리스 전에 `Cargo.toml`의 `workspace.package.version`을 올려야 하며, 같은 버전이 이미 있으면 실패합니다.
+`develop` → `stage` → `release` 순서로 병합합니다. `stage`에 병합하면 [Releases](https://github.com/alsrjs0725/ebms_client/releases)의 사전 릴리스 `stage`가 새 빌드로 바뀌고, `release`에 병합하면 정식 릴리스 `v<버전>`이 만들어집니다(Windows 단일 실행 파일 `ebms-windows-x64.exe`. 같이 올리는 `ebms-windows-x64.zip`은 zip을 받는 0.2.x 업데이터용이며, 그 버전 사용자가 다 넘어오면 지웁니다). 정식 릴리스 전에 `Cargo.toml`의 `workspace.package.version`을 올려야 하며, 같은 버전이 이미 있으면 실패합니다.
 
 ## 개발
 
@@ -52,9 +52,9 @@ cargo test --workspace
 
 ## 라이선스
 
-EBMS 클라이언트 코드는 [MIT 라이선스](LICENSE)입니다. 다만 Windows 백엔드가 쓰는 `winfsp`·`winfsp-sys` 크레이트가 GPL-3.0이라, 이를 정적 링크한 배포용 실행 파일(`ebms-app.exe`)은 전체가 GPL-3.0 조건을 따릅니다. 해당 소스는 이 저장소의 릴리스 태그에 있습니다.
+EBMS 클라이언트 코드는 [MIT 라이선스](LICENSE)입니다. 다만 Windows 백엔드가 쓰는 `winfsp`·`winfsp-sys` 크레이트가 GPL-3.0이라, 이를 정적 링크한 배포용 실행 파일(`ebms-windows-x64.exe`)은 전체가 GPL-3.0 조건을 따릅니다. 해당 소스는 이 저장소의 릴리스 태그에 있습니다.
 
-릴리스 zip에는 포함된 크레이트의 저작권·라이선스 전문을 모은 `THIRD_PARTY_LICENSES.html`이 함께 들어 있습니다. [cargo-about](https://github.com/EmbarkStudios/cargo-about)으로 만들며(`about.toml`, `about.hbs`), 허용 목록에 없는 라이선스의 크레이트가 들어오면 CI가 실패하므로 확인 후 `about.toml`에 추가합니다.
+포함된 크레이트의 저작권·라이선스 전문을 모은 `THIRD_PARTY_LICENSES.html`은 exe 안에 들어 있고, 설정 창의 "오픈소스 라이선스 보기"로 엽니다(`src-tauri/build.rs`가 저장소 루트의 파일을 넣음. 없으면 안내 페이지가 들어가며, 릴리스 빌드는 `EBMS_REQUIRE_LICENSES=1`이라 파일이 없으면 실패). [cargo-about](https://github.com/EmbarkStudios/cargo-about)으로 만들며(`about.toml`, `about.hbs`), 허용 목록에 없는 라이선스의 크레이트가 들어오면 CI가 실패하므로 확인 후 `about.toml`에 추가합니다.
 
 ```bash
 cargo install cargo-about --features cli

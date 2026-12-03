@@ -33,27 +33,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # 릴리스 빌드는 캐시 없이 처음부터 빌드합니다(클린 빌드)
       - run: cargo test --workspace
-      - run: cargo build --release -p ebms-app --features tauri/custom-protocol
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about
-      # 포함된 crate의 저작권·라이선스 고지(about.toml, about.hbs)
+      # 포함된 crate의 저작권·라이선스 고지(about.toml, about.hbs). exe 안에 넣으므로 빌드 전에 만든다.
       - run: cargo about generate --workspace about.hbs -o THIRD_PARTY_LICENSES.html
+      # EBMS_REQUIRE_LICENSES: 고지 파일이 없으면 빌드 실패(src-tauri/build.rs)
+      - run: cargo build --release -p ebms-app --features tauri/custom-protocol
+        env:
+          EBMS_REQUIRE_LICENSES: "1"
       - name: 패키징
         shell: bash
         run: |
           name="ebms-${{ matrix.platform }}"
           mkdir -p "dist/$name"
-          # 실행에 필요한 앱과 라이선스 고지만 담는다
+          # 배포는 단일 exe(라이선스 고지는 exe 안에 들어 있음)
+          cp "target/release/ebms-app${{ matrix.exe }}" "dist/$name${{ matrix.exe }}"
+          # zip은 zip을 받아 ebms-app.exe를 찾는 0.2.x 업데이터용. 그 버전들이 다 바뀐 뒤 지운다.
           cp "target/release/ebms-app${{ matrix.exe }}" LICENSE THIRD_PARTY_LICENSES.html "dist/$name/"
           cd dist
           7z a "$name.zip" "$name" >/dev/null
+          rm -r "$name"
       # 이 저장소의 이 커밋에서 GitHub Actions가 빌드했다는 증명(gh attestation verify로 확인)
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
+            dist/ebms-${{ matrix.platform }}${{ matrix.exe }}
             dist/ebms-${{ matrix.platform }}.zip
-            dist/ebms-${{ matrix.platform }}/ebms-app${{ matrix.exe }}
       - uses: actions/upload-artifact@v4
         with:
           name: ebms-${{ matrix.platform }}
@@ -83,9 +89,8 @@ jobs:
             echo "::warning::VIRUSTOTAL_API_KEY 시크릿이 없어 VirusTotal 제출을 건너뜁니다."
             exit 0
           fi
-          mkdir -p vt && cd vt
-          unzip -q ../dist/ebms-windows-x64.zip
-          for f in ../dist/ebms-windows-x64.zip ebms-windows-x64/ebms-app.exe; do
+          # zip 안의 exe는 단일 exe와 같은 파일이라 exe만 낸다.
+          for f in dist/ebms-windows-x64.exe; do
             # 32MB를 넘는 파일은 큰 파일용 업로드 주소를 받아 올립니다.
             url=https://www.virustotal.com/api/v3/files
             if [ "$(stat -c %s "$f")" -gt 32000000 ]; then
@@ -117,11 +122,8 @@ jobs:
           # 직전 정식 릴리스(새로 만들기 전에 조회)
           prev=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
 
-          mkdir -p vt && cd vt
-          unzip -qo ../dist/ebms-windows-x64.zip
-          cd ..
           {
-            echo "커밋 ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). Windows 가상 드라이브에는 WinFsp(https://winfsp.dev/rel/) 설치가 필요합니다."
+            echo "커밋 ${GITHUB_SHA::7} (${GITHUB_REF_NAME}). ebms-windows-x64.exe를 새 폴더에 두고 실행하세요(받은 곡·설정은 그 옆 data 폴더). Windows 가상 드라이브에는 WinFsp(https://winfsp.dev/rel/) 설치가 필요합니다."
             echo
             if [ -n "$prev" ]; then
               echo "이전 릴리스($prev)와 비교: $repo_url/compare/$prev...${GITHUB_SHA}"
@@ -131,16 +133,18 @@ jobs:
             echo
             echo "GitHub Actions가 공개 소스에서 캐시 없이 빌드했습니다. 빌드 기록: $repo_url/actions/runs/$GITHUB_RUN_ID"
             echo
-            for f in dist/ebms-windows-x64.zip vt/ebms-windows-x64/ebms-app.exe; do
+            for f in dist/ebms-windows-x64.exe dist/ebms-windows-x64.zip; do
               sum=$(sha256sum "$f" | cut -d' ' -f1)
               echo "- $(basename "$f")"
               echo "  - SHA-256: $sum"
-              if [ -n "${VT_SUBMITTED:-}" ]; then
+              if [ -n "${VT_SUBMITTED:-}" ] && [ "${f##*.}" = exe ]; then
                 echo "  - VirusTotal: https://www.virustotal.com/gui/file/$sum"
               fi
             done
             echo
-            echo "빌드 증명 확인: gh attestation verify ebms-windows-x64.zip -R $GITHUB_REPOSITORY"
+            echo "ebms-windows-x64.zip은 0.2.x의 자동 업데이트용입니다(안의 exe는 위 exe와 같음). 새로 받을 때는 exe를 쓰세요."
+            echo
+            echo "빌드 증명 확인: gh attestation verify ebms-windows-x64.exe -R $GITHUB_REPOSITORY"
           } > notes.md
           cat notes.md
 

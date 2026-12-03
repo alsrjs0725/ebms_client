@@ -1,6 +1,6 @@
 //! 업데이트 창. 앱이 켜질 때 GitHub Releases에 새 정식 릴리스가 있으면 업데이트할지 묻는다.
 //!
-//! "업데이트"를 누르면 패키지를 받아 실행 파일 폴더의 파일을 바꾸고([`ebms_core::update::install`]),
+//! "업데이트"를 누르면 새 exe를 받아 지금 실행 중인 exe를 바꾸고([`ebms_core::update::install`]),
 //! 새 실행 파일을 `--after-update <pid>`로 띄운 뒤 끝난다. 새 프로세스는 이전 프로세스가 끝나기를
 //! 기다렸다가(단일 인스턴스, 가상 드라이브) 뜬다. 실행 파일 옆 `data` 폴더는 건드리지 않는다.
 //! 업데이트 확인은 Windows 릴리스 빌드에서만 한다.
@@ -13,11 +13,6 @@ use ebms_core::update::{self, Release};
 use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 const WINDOW: &str = "update";
-const APP_EXE: &str = if cfg!(windows) {
-    "ebms-app.exe"
-} else {
-    "ebms-app"
-};
 /// 확인에 실패하면(켜진 직후 네트워크가 아직 안 붙은 경우 등) 다시 확인하기까지 기다리는 시간
 const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(30), Duration::from_secs(120)];
 /// 업데이트 뒤 새 프로세스가 이전 프로세스를 기다리는 최대 시간
@@ -146,17 +141,18 @@ pub fn dismiss_update(app: AppHandle) {
 #[tauri::command]
 pub async fn apply_update(app: AppHandle, state: State<'_, Update>) -> Result<(), String> {
     let release = state.release().ok_or("no update")?;
-    let dir = exe_dir().ok_or("could not find the app folder")?;
+    // 사용자가 exe 이름을 바꿨어도 그 이름 그대로 바꾼다.
+    let exe = std::env::current_exe().map_err(|e| format!("could not find the app: {e}"))?;
     let data = update::download(&release)
         .await
         .map_err(|e| e.to_string())?;
-    let install_dir = dir.clone();
-    tauri::async_runtime::spawn_blocking(move || update::install(&data, &install_dir, APP_EXE))
+    let target = exe.clone();
+    tauri::async_runtime::spawn_blocking(move || update::install(&data, &target))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
     tracing::info!(version = %release.version, "update installed, restarting");
-    std::process::Command::new(dir.join(APP_EXE))
+    std::process::Command::new(&exe)
         .arg(AFTER_UPDATE)
         .arg(std::process::id().to_string())
         .spawn()
