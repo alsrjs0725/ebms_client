@@ -114,6 +114,17 @@ impl Paths {
         self.root.join("no_ticket_until")
     }
 
+    /// DB 불러오기([`crate::dbfile`])로 마지막에 반영한 DB 목차·차트 목록의 사본. DB 폴더를 지워도
+    /// 곡의 pixeldrain 링크, 티켓 규칙, 난이도표 맞추기를 쓸 수 있게 둔다.
+    pub fn db_copy(&self) -> PathBuf {
+        self.root.join("db")
+    }
+
+    /// DB 모드에서 서버 없이 쓰는 로컬 티켓 상태.
+    pub fn local_tickets(&self) -> PathBuf {
+        self.root.join("local_tickets.json")
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

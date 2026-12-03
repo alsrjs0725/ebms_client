@@ -5,6 +5,7 @@
 //! - [`config`]: 연결한 서버(하나)와 앱 데이터 폴더
 //! - [`session`]: 서버별 세션키 저장 (OS 키체인, 안 되면 파일)
 //! - [`sync`]: 차트 청크·매니페스트 동기화
+//! - [`dbfile`]: DB 불러오기 (서버가 내보낸 DB 폴더로 동기화, 서버 없이 쓰는 로컬 티켓)
 //! - [`index`]: 로컬 SQLite 인덱스
 //! - [`tree`]: 가상 드라이브에 보여줄 곡/파일 트리
 //! - [`fetch`]: 요청 시 다운로드 (사전 파일은 파일 하나, 플레이 파일은 곡 zip 전체)
@@ -27,6 +28,7 @@ pub mod auth;
 pub mod cache;
 pub mod client;
 pub mod config;
+pub mod dbfile;
 pub mod drive;
 pub mod error;
 pub mod fetch;

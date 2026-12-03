@@ -82,6 +82,8 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
         .invoke_handler(tauri::generate_handler![
             commands::server_info,
             commands::add_server,
+            commands::add_server_db,
+            commands::set_download_source,
             commands::remove_server,
             commands::clear_cache,
             commands::login,
