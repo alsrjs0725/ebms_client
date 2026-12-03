@@ -411,6 +411,22 @@ async function loadPre() {
   updatePreForm();
 }
 
+/** 곡 통째로 받기 표가 바뀌면 받을 차트 청크(user)가 바뀌므로 받을 용량을 다시 센다. 고르던 체크는 그대로 둔다. */
+function refreshPending() {
+  pendingCache = null;
+  refresh().catch(() => {});
+  if (!prePending) return;
+  prePending = "loading";
+  $("pre-pending").textContent = "받을 용량을 계산하는 중…";
+  $("pre-pending").hidden = false;
+  invoke("pending_download")
+    .catch(() => null)
+    .then((p) => {
+      prePending = p;
+      updatePreForm();
+    });
+}
+
 function updatePreForm() {
   const form = $("pre-form");
   const byTable = form.scope.value === "tables";
@@ -482,6 +498,7 @@ async function refreshTables() {
       run(remove, async () => {
         await invoke("remove_user_table", { url: t.url });
         await refreshTables();
+        refreshPending();
       }),
     );
     td.append(remove);
@@ -520,6 +537,7 @@ $("table-form").addEventListener("submit", (e) => {
     showMessage(`${t.name}: 서버에 있는 곡 ${t.songs.length}곡 (차트 ${t.matched_charts}/${t.charts})`, "info");
     $("table-url").value = "";
     await refreshTables();
+    refreshPending();
   });
 });
 
