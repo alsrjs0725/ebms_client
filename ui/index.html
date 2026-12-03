@@ -3,40 +3,137 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EBMS 설정</title>
+  <title>EBMS</title>
   <link rel="stylesheet" href="style.css">
   <script src="main.js" defer></script>
 </head>
 <body>
-  <main>
-    <h1>EBMS 설정</h1>
+  <header class="top">
+    <div id="status" class="status">
+      <span id="st-login" class="chip"></span>
+      <span id="st-drive" class="chip"></span>
+      <span id="st-sync" class="chip" hidden></span>
+      <span id="st-tickets" class="chip" hidden></span>
+      <button id="st-sync-now" class="secondary small" hidden>지금 동기화</button>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab" role="tab" data-tab="home">홈</button>
+      <button class="tab" role="tab" data-tab="tables">난이도표</button>
+      <button class="tab" role="tab" data-tab="personal">개인 채보</button>
+      <button class="tab" role="tab" data-tab="settings">설정</button>
+    </nav>
     <p id="message" class="message" hidden></p>
+  </header>
 
-    <section>
-      <h2>서버</h2>
-      <p id="empty" class="muted" hidden>아직 추가한 서버가 없습니다. 아래에서 서버 주소를 넣어 주세요.</p>
-      <ul id="servers" class="servers"></ul>
-      <p id="switch-hint" class="muted" hidden>다른 서버로 바꾸려면 이 서버를 삭제한 뒤 추가하세요. 로컬 데이터를 남기면 다시 추가할 때 그대로 씁니다.</p>
+  <main>
+    <!-- ① 홈: 처음 설정 순서와 서버·계정 -->
+    <section id="tab-home" class="panel">
+      <ol id="setup" class="setup" hidden>
+        <li data-step="server">서버 추가</li>
+        <li data-step="login">로그인</li>
+        <li data-step="drive">가상 드라이브 연결 <button class="link" data-goto="settings">설정 탭</button></li>
+        <li data-step="player">구동기(beatoraja 등) 곡 폴더에 <span id="setup-folder">드라이브의 서버 이름 폴더</span> 등록</li>
+      </ol>
 
-      <form id="add-form" class="add">
-        <input id="add-url" type="url" placeholder="서버 주소 (https://…)" required>
-        <input id="add-name" type="text" placeholder="이름 (선택)">
-        <button type="submit">서버 추가</button>
-      </form>
+      <div id="no-server" hidden>
+        <h2>서버 추가</h2>
+        <p class="muted">아직 추가한 서버가 없습니다. 서버 주소를 넣어 주세요.</p>
+        <form id="add-form" class="add">
+          <input id="add-url" type="url" placeholder="서버 주소 (https://…)" required>
+          <input id="add-name" type="text" placeholder="이름 (선택)">
+          <button type="submit">서버 추가</button>
+        </form>
+      </div>
+
+      <div id="server" class="server" hidden>
+        <div class="head">
+          <div>
+            <strong id="sv-name"></strong>
+            <span id="sv-badge" class="badge"></span>
+          </div>
+          <span id="sv-url" class="url muted"></span>
+        </div>
+        <p id="sv-insecure" class="warning" hidden>암호화되지 않은 http 주소입니다. 세션키가 평문으로 전송됩니다.</p>
+        <dl id="sv-account" class="account"></dl>
+        <p id="sv-session-file" class="warning" hidden>키체인을 쓸 수 없어 세션키를 파일에 저장했습니다. 공용 PC라면 다 쓴 뒤 로그아웃하세요.</p>
+        <p id="sv-sync" class="sync muted"></p>
+        <p id="sv-pre-scope" class="pre-scope muted"></p>
+        <div class="actions">
+          <button id="login">로그인</button>
+        </div>
+      </div>
     </section>
 
-    <section>
+    <!-- ② 난이도표: 사전 다운로드 범위와 난이도표 곡 받기 -->
+    <section id="tab-tables" class="panel" hidden>
+      <p class="need-login muted" hidden>로그인한 뒤 쓸 수 있습니다.</p>
+      <div class="need-login-body">
+        <h2>미리 받기 범위</h2>
+        <form id="pre-form">
+          <p class="muted">동기화 때 배너·프리뷰 등을 미리 받을 곡입니다. 고르지 않은 곡도 목록에는 모두 보이고, 사전 파일은 읽을 때 하나씩 받습니다.</p>
+          <label class="choice"><input type="radio" name="scope" value="all"> 전곡</label>
+          <label class="choice"><input type="radio" name="scope" value="tables"> 고른 난이도표의 곡만</label>
+          <ul id="pre-list" class="pre-list"></ul>
+          <p id="pre-empty" class="muted" hidden></p>
+          <p id="pre-pending" class="pending" hidden></p>
+          <div class="actions">
+            <button id="pre-save" type="submit">저장하고 동기화</button>
+          </div>
+        </form>
+
+        <h2>곡 통째로 받기</h2>
+        <p class="muted">난이도표 주소를 넣으면 이 PC가 표를 읽고, 서버에는 차트 해시만 보내 서버에 있는 곡을 찾습니다. 받은 곡은 캐시 용량과 상관없이 "항상 보관"합니다. 곡마다 티켓 1개를 쓰고, 구동기용으로 1개는 남겨 둡니다.</p>
+        <form id="table-form" class="add">
+          <input id="table-url" type="url" placeholder="난이도표 주소 (https://…)" required>
+          <button type="submit">추가</button>
+        </form>
+        <table class="personal-table">
+          <thead><tr><th>난이도표</th><th>서버에 있는 곡</th><th></th></tr></thead>
+          <tbody id="table-rows"></tbody>
+        </table>
+        <p id="table-empty" class="muted" hidden>아직 추가한 난이도표가 없습니다.</p>
+        <p id="table-total" class="pending" hidden></p>
+        <p id="table-progress" class="muted" hidden></p>
+        <div class="actions">
+          <button id="table-start">곡 받기 시작</button>
+          <button id="table-stop" class="secondary" hidden>멈추기</button>
+          <button id="table-refresh" class="secondary">표 다시 읽기</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ③ 개인 채보 -->
+    <section id="tab-personal" class="panel" hidden>
+      <p class="need-server muted" hidden>서버를 추가한 뒤 쓸 수 있습니다.</p>
+      <div class="need-server-body">
+        <p class="muted">가진 채보 파일을 서버의 곡에 연결하면 가상 드라이브의 그 곡 폴더에 보이고, 키음·BGA는 그 곡 것을 씁니다. 채보는 서버에 올리지 않고 이 PC에만 복사해 둡니다. 고친 채보는 같은 파일을 다시 연결하면 바뀝니다.</p>
+        <table class="personal-table">
+          <thead><tr><th>채보</th><th>연결한 곡</th><th></th></tr></thead>
+          <tbody id="personal-rows"></tbody>
+        </table>
+        <p id="personal-empty" class="muted" hidden>아직 연결한 채보가 없습니다.</p>
+
+        <h2>채보 연결</h2>
+        <input id="personal-search" class="search" type="search" placeholder="곡 검색 (번호, 아티스트, 제목)" autocomplete="off">
+        <ul id="personal-songs" class="pre-list song-list"></ul>
+        <p id="personal-songs-empty" class="muted" hidden></p>
+        <div class="actions">
+          <button id="personal-add" disabled>채보 파일 선택해 연결</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ④ 설정. 계정·서버 관리(위험한 동작)는 맨 아래 -->
+    <section id="tab-settings" class="panel" hidden>
       <h2>가상 드라이브</h2>
       <p id="drive-status" class="muted"></p>
       <form id="drive-form" class="add">
         <input id="drive-path" type="text" placeholder="마운트 위치 (예: E:)">
         <button type="submit">위치 변경</button>
       </form>
-      <p class="muted">서버 이름 폴더 아래에 곡이 보입니다. 구동기(beatoraja 등)의 곡 폴더에 그 폴더를 등록하세요.</p>
-      <p class="muted">키음·BGA를 처음 읽으면 곡 전체를 받으며 티켓 1개를 씁니다. 구동기가 아닌 프로그램(백업, 검색, 썸네일 등)의 읽기는 거절하니, 이 폴더는 백업·검색 대상에서 빼 두세요.</p>
-    </section>
+      <p class="muted">서버 이름 폴더 아래에 곡이 보입니다. 구동기(beatoraja 등)의 곡 폴더에 그 폴더를 등록하세요. 키음·BGA를 처음 읽으면 곡 전체를 받으며 티켓 1개를 씁니다.</p>
+      <p class="warning">구동기가 아닌 프로그램(백업, 검색, 썸네일 등)의 읽기는 거절합니다. 이 드라이브는 백업·검색 대상에서 빼 두세요.</p>
 
-    <section>
       <h2>구동기</h2>
       <p id="default-players" class="muted"></p>
       <ul id="custom-players" class="players"></ul>
@@ -44,126 +141,44 @@
         <button id="add-player">구동기 exe 선택</button>
       </div>
       <p class="muted">목록에 없는 구동기는 실행 파일(.exe)을 직접 고르세요. 고른 파일과 경로가 같은 프로그램만 곡을 받을 수 있습니다. 구동기를 옮기면 다시 골라 주세요.</p>
-    </section>
 
-    <section>
-      <h2>캐시</h2>
+      <h2>다운로드</h2>
+      <p id="usage" class="muted" hidden></p>
       <form id="cache-form" class="add">
-        <input id="cache-limit" type="number" min="1" step="1" required aria-label="캐시 용량 (GB)">
+        <label for="cache-limit" class="muted inline-label">캐시 용량</label>
+        <input id="cache-limit" type="number" min="1" step="1" required>
         <span class="muted">GB</span>
         <button type="submit">용량 변경</button>
+        <button id="clear-cache" type="button" class="secondary">캐시 비우기</button>
       </form>
       <p class="muted">이 용량까지 받은 키음·BGA를 보관합니다. 넘으면 오래 안 쓴 곡부터 지웁니다.</p>
-    </section>
-
-    <section>
-      <h2>pixeldrain 다운로드</h2>
       <label class="check">
         <input id="pixeldrain-enabled" type="checkbox" checked>
         서버가 바쁠 때 pixeldrain(gingerrush 공개 미러)에서 곡 받기
       </label>
-      <p class="muted">켜 두면 서버 회선이 붐빌 때 같은 곡을 pixeldrain에서 받습니다(이 PC의 pixeldrain 무료 할당량 안에서, 티켓은 똑같이 1개). 끄면 서버에서만 받으므로 서버가 붐빌 때 다운로드 우선순위가 밀리거나 실패할 수 있습니다.</p>
-    </section>
+      <p class="muted">켜 두면 서버가 붐빌 때 같은 곡을 pixeldrain에서 받습니다(이 PC의 무료 할당량 안에서, 티켓은 똑같이 1개). 끄면 서버에서만 받아 붐빌 때 밀리거나 실패할 수 있습니다.</p>
 
-    <section>
       <h2>로그</h2>
       <p id="log-path" class="muted"></p>
       <div class="actions">
         <button id="open-logs" class="secondary">로그 폴더 열기</button>
       </div>
-    </section>
 
-    <footer>
-      <p class="muted">이 창을 닫으면 EBMS가 종료되고 가상 드라이브도 내려갑니다.</p>
-    </footer>
-  </main>
-
-  <dialog id="pre-dialog" class="pre-dialog">
-    <form id="pre-form" method="dialog">
-      <h2 id="pre-title">사전 다운로드 범위</h2>
-      <p class="muted">동기화 때 배너·프리뷰 등을 미리 받을 곡입니다. 고르지 않은 곡도 목록에는 모두 보이고, 사전 파일은 읽을 때 하나씩 받습니다.</p>
-      <label class="choice"><input type="radio" name="scope" value="all"> 전곡</label>
-      <label class="choice"><input type="radio" name="scope" value="tables"> 고른 난이도표의 곡만</label>
-      <ul id="pre-list" class="pre-list"></ul>
-      <p id="pre-empty" class="muted" hidden></p>
-      <p id="pre-pending" class="pending" hidden></p>
-      <div class="actions">
-        <button id="pre-save" type="submit" value="save">저장하고 동기화</button>
-        <button type="submit" value="cancel" class="secondary" formnovalidate>취소</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="table-dialog" class="pre-dialog personal-dialog">
-    <h2 id="table-title">난이도표 곡 받기</h2>
-    <p class="muted">난이도표 주소를 넣으면 이 PC가 표를 읽고, 서버에는 차트 해시만 보내 서버에 있는 곡을 찾습니다. 받은 곡은 캐시 용량과 상관없이 "항상 보관"합니다. 곡마다 티켓 1개를 쓰고, 구동기용으로 1개는 남겨 둡니다.</p>
-    <form id="table-form" class="add">
-      <input id="table-url" type="url" placeholder="난이도표 주소 (https://…)" required>
-      <button type="submit">추가</button>
-    </form>
-    <table class="personal-table">
-      <thead><tr><th>난이도표</th><th>서버에 있는 곡</th><th></th></tr></thead>
-      <tbody id="table-rows"></tbody>
-    </table>
-    <p id="table-empty" class="muted" hidden>아직 추가한 난이도표가 없습니다.</p>
-    <p id="table-total" class="pending" hidden></p>
-    <p id="table-progress" class="muted" hidden></p>
-    <div class="actions">
-      <button id="table-start">곡 받기 시작</button>
-      <button id="table-stop" class="secondary" hidden>멈추기</button>
-      <button id="table-refresh" class="secondary">표 다시 읽기</button>
-      <form method="dialog"><button class="secondary">닫기</button></form>
-    </div>
-  </dialog>
-
-  <dialog id="personal-dialog" class="pre-dialog personal-dialog">
-    <h2 id="personal-title">개인 채보</h2>
-    <p class="muted">가진 채보 파일을 서버의 곡에 연결하면 가상 드라이브의 그 곡 폴더에 보이고, 키음·BGA는 그 곡 것을 씁니다. 채보는 서버에 올리지 않고 이 PC에만 복사해 둡니다. 고친 채보는 같은 파일을 다시 연결하면 바뀝니다.</p>
-    <table class="personal-table">
-      <thead><tr><th>채보</th><th>연결한 곡</th><th></th></tr></thead>
-      <tbody id="personal-rows"></tbody>
-    </table>
-    <p id="personal-empty" class="muted" hidden>아직 연결한 채보가 없습니다.</p>
-
-    <h3>채보 연결</h3>
-    <input id="personal-search" class="search" type="search" placeholder="곡 검색 (번호, 아티스트, 제목)" autocomplete="off">
-    <ul id="personal-songs" class="pre-list song-list"></ul>
-    <p id="personal-songs-empty" class="muted" hidden></p>
-    <div class="actions">
-      <button id="personal-add" disabled>채보 파일 선택해 연결</button>
-      <form method="dialog"><button class="secondary">닫기</button></form>
-    </div>
-  </dialog>
-
-  <template id="server-template">
-    <li class="server">
-      <div class="head">
-        <div>
-          <strong class="name"></strong>
-          <span class="badge"></span>
-          <span class="sync-state" hidden></span>
+      <div id="manage" class="manage" hidden>
+        <h2>계정·서버 관리</h2>
+        <p id="switch-hint" class="muted">다른 서버로 바꾸려면 이 서버를 삭제한 뒤 추가하세요. 로컬 데이터를 남기면 다시 추가할 때 그대로 씁니다.</p>
+        <div class="actions">
+          <button id="logout" class="secondary">로그아웃</button>
+          <button id="account-link" class="secondary">다른 계정 연결</button>
+          <button id="remove" class="danger">서버 삭제</button>
+          <button id="remove-purge" class="danger">서버 삭제 + 로컬 데이터 지우기</button>
         </div>
-        <span class="url muted"></span>
       </div>
-      <p class="insecure warning" hidden>암호화되지 않은 http 주소입니다. 세션키가 평문으로 전송됩니다.</p>
-      <dl class="account"></dl>
-      <p class="session-file warning" hidden>키체인을 쓸 수 없어 세션키를 파일에 저장했습니다. 공용 PC라면 다 쓴 뒤 로그아웃하세요.</p>
-      <p class="sync muted"></p>
-      <p class="pre-scope muted"></p>
-      <p class="usage muted"></p>
-      <div class="actions">
-        <button class="login">로그인</button>
-        <button class="logout secondary">로그아웃</button>
-        <button class="account-link secondary">다른 계정 연결</button>
-        <button class="sync-now secondary">지금 동기화</button>
-        <button class="pre-tables secondary">사전 다운로드 범위</button>
-        <button class="table-dl secondary">난이도표 곡 받기</button>
-        <button class="personal secondary">개인 채보</button>
-        <button class="clear-cache secondary">캐시 비우기</button>
-        <button class="remove danger">삭제</button>
-        <button class="remove-purge danger">삭제 + 로컬 데이터 지우기</button>
-      </div>
-    </li>
-  </template>
+
+      <footer>
+        <p class="muted">창을 닫으면 트레이로 내려가고 가상 드라이브는 계속 연결됩니다. 끝내려면 트레이 아이콘 메뉴에서 "종료"를 누르세요.</p>
+      </footer>
+    </section>
+  </main>
 </body>
 </html>
