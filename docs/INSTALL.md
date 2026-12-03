@@ -29,14 +29,15 @@ beatoraja, LR2(lr2oraja, LR2body), Qwilight를 기본으로 인식합니다. 충
 
 ### 2. EBMS 받기
 
-[최신 릴리스](https://github.com/alsrjs0725/ebms_client/releases/latest)에서 `ebms-windows-x64.zip`을 받아 원하는 폴더에 압축을 풉니다.
+[최신 릴리스](https://github.com/alsrjs0725/ebms_client/releases/latest)에서 `ebms-windows-x64.exe`를 받아 새 폴더(예: `D:\EBMS`)에 둡니다. 실행 파일 하나뿐입니다.
 
-- 받은 파일과 캐시는 **압축을 푼 폴더 안의 `data` 폴더**에 저장됩니다. 여유 공간이 있는 드라이브에 풀어 주세요(사전 다운로드 약 10GB + 캐시 기본 5GB).
-- zip에는 `ebms-app.exe`와 라이선스 파일(`LICENSE`, `THIRD_PARTY_LICENSES.html`)만 들어 있습니다.
+- 받은 파일과 캐시는 **exe와 같은 폴더의 `data` 폴더**에 저장됩니다. 여유 공간이 있는 드라이브에 두세요(사전 다운로드 약 10GB + 캐시 기본 5GB). 다운로드 폴더에 그대로 두지 말고 전용 폴더로 옮기는 것을 권합니다.
+- 라이선스 고지는 exe 안에 들어 있어 설정 창의 "오픈소스 라이선스 보기"로 볼 수 있습니다.
+- 같은 릴리스의 `ebms-windows-x64.zip`은 예전 버전(0.2.x) 자동 업데이트용입니다. 새로 받을 때는 exe를 쓰세요.
 
 ### 3. 실행
 
-`ebms-app.exe`를 실행하면 설정 창이 뜹니다.
+`ebms-windows-x64.exe`를 실행하면 설정 창이 뜹니다. 파일 이름은 바꿔도 됩니다.
 
 - **설정 창을 닫으면 EBMS가 종료되고 가상 드라이브도 내려갑니다.** 플레이하는 동안에는 창을 켜 두세요(최소화는 괜찮습니다).
 - 켤 때 새 버전이 있으면 업데이트할지 묻습니다. "업데이트"를 누르면 알아서 바꾸고 다시 시작하며, `data` 폴더는 그대로 둡니다.

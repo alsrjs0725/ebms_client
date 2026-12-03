@@ -1,14 +1,14 @@
 //! 클라이언트 자동 업데이트. GitHub Releases의 최신 정식 릴리스(사전 릴리스 `stage` 제외)를 확인하고,
-//! 받은 zip으로 실행 파일 폴더의 파일을 바꾼다.
+//! 받은 실행 파일(단일 exe)로 지금 실행 중인 exe를 바꾼다.
 //!
-//! zip에 든 파일만 바꾸고, 실행 파일 옆 `data` 폴더(앱 데이터) 등 나머지는 건드리지 않는다.
+//! exe 하나만 바꾸고, 실행 파일 옆 `data` 폴더(앱 데이터) 등 나머지는 건드리지 않는다.
+//! 라이선스 고지는 exe 안에 들어 있다. 예전 zip 배포 때 풀어 둔 `LICENSE` 등은 그대로 남는다.
 //! Windows는 실행 중인 exe를 덮어쓸 수 없지만 이름은 바꿀 수 있으므로, 기존 파일을 `*.old`로 옮긴 뒤
 //! 새 파일을 놓는다. 비켜 둔 파일 목록은 [`OLD_LIST`]에 적어 두고, 다음 실행 때 [`cleanup`]이
 //! 그 목록의 `*.old`만 지운다(실행 폴더에 있던 사용자의 다른 `*.old`는 건드리지 않는다).
 //!
 //! 받는 주소는 이 저장소의 릴리스 다운로드 주소여야 하고, GitHub가 준 SHA-256이 있어야 설치한다.
 
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -18,14 +18,13 @@ use crate::{Error, Result};
 
 /// 릴리스를 올리는 저장소
 pub const REPO: &str = "alsrjs0725/ebms_client";
-/// 릴리스에 올라가는 Windows 패키지 (`release.yml`의 패키징 이름)
-pub const ASSET: &str = "ebms-windows-x64.zip";
+/// 릴리스에 올라가는 Windows 실행 파일 (`release.yml`의 패키징 이름).
+/// 같은 릴리스의 `ebms-windows-x64.zip`은 zip을 받던 0.2.x 업데이터용이다.
+pub const ASSET: &str = "ebms-windows-x64.exe";
 /// 바꿔 놓은 기존 파일에 붙이는 접미사
 const OLD_SUFFIX: &str = ".old";
-/// 새 파일을 풀어 두는 폴더. 같은 드라이브여야 이름 바꾸기로 옮길 수 있어 실행 파일 폴더 안에 둔다.
+/// 새 파일을 받아 두는 폴더. 같은 드라이브여야 이름 바꾸기로 옮길 수 있어 실행 파일 폴더 안에 둔다.
 const STAGING: &str = ".update";
-/// 앱 데이터 폴더. zip에 있더라도 풀지 않는다. Windows는 대소문자를 가리지 않으므로 그렇게 비교한다.
-const DATA_DIR: &str = "data";
 /// 업데이트가 비켜 둔 파일(`*.old`를 뗀 상대 경로)을 한 줄에 하나씩 적는 파일.
 const OLD_LIST: &str = ".update-old";
 /// [`OLD_LIST`]가 없던 옛 업데이터가 남겼을 수 있는 `*.old`. 실행 폴더 바로 아래의 이 이름만 지운다.
@@ -192,62 +191,27 @@ pub async fn download(rel: &Release) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// 받은 패키지(`zip`)로 `dir`의 파일을 바꾼다. 패키지에 `required` 파일이 없으면 아무것도 바꾸지 않는다.
-///
-/// zip의 최상위 폴더(`ebms-windows-x64/`)는 벗겨 낸다. 중간에 실패하면 바꾼 파일을 되돌린다.
-pub fn install(zip: &[u8], dir: &Path, required: &str) -> Result<()> {
+/// 실행 파일의 첫 두 바이트(PE 형식 `MZ`)
+const EXE_MAGIC: &[u8] = b"MZ";
+
+/// 받은 실행 파일(`exe`)로 `target`(지금 실행 중인 exe)을 바꾼다. 기존 파일은 `*.old`로 비켜 둔다.
+/// 실행 파일이 아니면 아무것도 바꾸지 않는다. 같은 폴더의 다른 파일(`data` 등)은 건드리지 않는다.
+pub fn install(exe: &[u8], target: &Path) -> Result<()> {
+    if !exe.starts_with(EXE_MAGIC) {
+        return Err(Error::Integrity(format!("{ASSET}: not an executable")));
+    }
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(Error::Other(format!("bad app path {}", target.display())));
+    };
+    let rel = PathBuf::from(name);
     let staging = dir.join(STAGING);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
-    let result = extract(zip, &staging).and_then(|files| {
-        if !files.iter().any(|f| f == Path::new(required)) {
-            return Err(Error::Other(format!("{ASSET} has no {required}")));
-        }
-        swap(&staging, dir, &files)
-    });
+    let result = std::fs::write(staging.join(&rel), exe)
+        .map_err(Error::from)
+        .and_then(|()| swap(&staging, dir, std::slice::from_ref(&rel)));
     let _ = std::fs::remove_dir_all(&staging);
     result
-}
-
-/// 파일을 `to`에 풀고, 푼 파일의 상대 경로를 돌려준다.
-fn extract(zip: &[u8], to: &Path) -> Result<Vec<PathBuf>> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
-    let mut files = Vec::new();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        if entry.is_dir() {
-            continue;
-        }
-        // enclosed_name은 `..`·절대 경로를 거른다.
-        let Some(name) = entry.enclosed_name() else {
-            continue;
-        };
-        let rel: PathBuf = name
-            .components()
-            .skip(1)
-            .filter(|c| matches!(c, Component::Normal(_)))
-            .collect();
-        let Some(Component::Normal(first)) = rel.components().next() else {
-            continue;
-        };
-        if is_data_dir(first) {
-            continue;
-        }
-        let path = to.join(&rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data)?;
-        std::fs::write(&path, data)?;
-        files.push(rel);
-    }
-    Ok(files)
-}
-
-fn is_data_dir(name: &std::ffi::OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|n| n.eq_ignore_ascii_case(DATA_DIR))
 }
 
 fn old_path(path: &Path) -> PathBuf {
@@ -343,7 +307,6 @@ fn write_old_list(dir: &Path, files: &[PathBuf]) -> std::io::Result<()> {
     }
     let mut text = String::new();
     for f in files {
-        // 패키지 경로는 UTF-8이다(zip의 enclosed_name).
         text.push_str(&f.to_string_lossy());
         text.push('\n');
     }
@@ -384,20 +347,6 @@ pub fn cleanup(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    fn make_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for (name, data) in files {
-            zip.start_file(*name, opts).unwrap();
-            zip.write_all(data).unwrap();
-        }
-        zip.finish().unwrap();
-        buf.into_inner()
-    }
 
     #[test]
     fn version_compare() {
@@ -420,66 +369,71 @@ mod tests {
             prerelease: pre,
             assets: vec![GhAsset {
                 name: asset.into(),
-                browser_download_url: "https://example.com/a.zip".into(),
+                browser_download_url: "https://example.com/a.exe".into(),
                 digest: None,
             }],
         };
         let got = pick(rel("v0.2.0", false, ASSET), "0.1.0").unwrap();
         assert_eq!(got.version, "0.2.0");
         assert!(pick(rel("v0.2.0", true, ASSET), "0.1.0").is_none());
-        assert!(pick(rel("v0.2.0", false, "other.zip"), "0.1.0").is_none());
+        // zip만 있는 예전 릴리스는 고르지 않는다
+        assert!(pick(rel("v0.2.0", false, "ebms-windows-x64.zip"), "0.1.0").is_none());
         assert!(pick(rel("v0.1.0", false, ASSET), "0.1.0").is_none());
     }
 
     #[test]
-    fn install_replaces_files_and_keeps_data() {
+    fn install_replaces_exe_and_keeps_others() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::write(dir.join("ebms-app.exe"), b"old app").unwrap();
-        std::fs::write(dir.join("README.md"), b"old readme").unwrap();
+        // 사용자가 받은 이름 그대로 둔 exe
+        let exe = dir.join("ebms-windows-x64 (1).exe");
+        std::fs::write(&exe, b"MZ old app").unwrap();
+        std::fs::write(dir.join("LICENSE"), b"old license").unwrap();
         std::fs::create_dir_all(dir.join("data")).unwrap();
         std::fs::write(dir.join("data/config.toml"), b"keep").unwrap();
 
-        let zip = make_zip(&[
-            ("ebms-windows-x64/ebms-app.exe", b"new app"),
-            ("ebms-windows-x64/ebms.exe", b"new cli"),
-            ("ebms-windows-x64/data/config.toml", b"overwrite"),
-            ("ebms-windows-x64/../evil", b"x"),
-        ]);
-        install(&zip, dir, "ebms-app.exe").unwrap();
+        install(b"MZ new app", &exe).unwrap();
 
-        assert_eq!(std::fs::read(dir.join("ebms-app.exe")).unwrap(), b"new app");
-        assert_eq!(std::fs::read(dir.join("ebms.exe")).unwrap(), b"new cli");
-        assert_eq!(std::fs::read(dir.join("README.md")).unwrap(), b"old readme");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ new app");
+        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"MZ old app");
+        assert_eq!(std::fs::read(dir.join("LICENSE")).unwrap(), b"old license");
         assert_eq!(
             std::fs::read(dir.join("data/config.toml")).unwrap(),
             b"keep"
         );
-        assert_eq!(
-            std::fs::read(dir.join("ebms-app.exe.old")).unwrap(),
-            b"old app"
-        );
         assert!(!dir.join(STAGING).exists());
-        assert!(!tmp.path().parent().unwrap().join("evil").exists());
 
         std::fs::write(dir.join("data/x.old"), b"user file").unwrap();
         cleanup(dir);
-        assert!(!dir.join("ebms-app.exe.old").exists());
+        assert!(!old_path(&exe).exists());
+        assert!(!dir.join(OLD_LIST).exists());
         assert!(dir.join("data/x.old").exists());
     }
 
     #[test]
+    fn install_rejects_non_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("ebms-app.exe");
+        std::fs::write(&exe, b"MZ old app").unwrap();
+        // 예전 zip 패키지(PK...)를 잘못 받은 경우
+        assert!(install(b"PK\x03\x04zip", &exe).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ old app");
+        assert!(!old_path(&exe).exists());
+        assert!(!tmp.path().join(STAGING).exists());
+    }
+
+    #[test]
     fn asset_url_must_be_this_repo_release() {
-        let ok = "https://github.com/alsrjs0725/ebms_client/releases/download/v0.2.2/ebms-windows-x64.zip";
+        let ok = "https://github.com/alsrjs0725/ebms_client/releases/download/v0.2.2/ebms-windows-x64.exe";
         assert!(trusted_asset_url(ok));
         for bad in [
-            "http://github.com/alsrjs0725/ebms_client/releases/download/v0.2.2/a.zip",
-            "https://github.com.evil.com/alsrjs0725/ebms_client/releases/download/v1/a.zip",
-            "https://evil@github.com/alsrjs0725/ebms_client/releases/download/v1/a.zip",
-            "https://github.com:444/alsrjs0725/ebms_client/releases/download/v1/a.zip",
-            "https://github.com/other/ebms_client/releases/download/v1/a.zip",
-            "https://github.com/alsrjs0725/ebms_client/releases/download/../../../other/x/releases/download/v1/a.zip",
-            "https://github.com/alsrjs0725/ebms_client/releases/download/%2e%2e/%2e%2e/%2e%2e/other/a.zip",
+            "http://github.com/alsrjs0725/ebms_client/releases/download/v0.2.2/a.exe",
+            "https://github.com.evil.com/alsrjs0725/ebms_client/releases/download/v1/a.exe",
+            "https://evil@github.com/alsrjs0725/ebms_client/releases/download/v1/a.exe",
+            "https://github.com:444/alsrjs0725/ebms_client/releases/download/v1/a.exe",
+            "https://github.com/other/ebms_client/releases/download/v1/a.exe",
+            "https://github.com/alsrjs0725/ebms_client/releases/download/../../../other/x/releases/download/v1/a.exe",
+            "https://github.com/alsrjs0725/ebms_client/releases/download/%2e%2e/%2e%2e/%2e%2e/other/a.exe",
             "not a url",
         ] {
             assert!(!trusted_asset_url(bad), "{bad}");
@@ -503,29 +457,15 @@ mod tests {
     }
 
     #[test]
-    fn data_dir_skipped_ignoring_case() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let zip = make_zip(&[
-            ("ebms-windows-x64/ebms-app.exe", b"new app"),
-            ("ebms-windows-x64/DATA/config.toml", b"x"),
-            ("ebms-windows-x64/Data/a", b"x"),
-        ]);
-        install(&zip, dir, "ebms-app.exe").unwrap();
-        assert!(!dir.join("DATA").exists());
-        assert!(!dir.join("Data").exists());
-    }
-
-    #[test]
     fn cleanup_keeps_unrelated_old_files() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::write(dir.join("ebms-app.exe"), b"old app").unwrap();
+        let exe = dir.join("ebms-app.exe");
+        std::fs::write(&exe, b"MZ old app").unwrap();
         std::fs::write(dir.join("report.old"), b"user").unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/x.old"), b"user").unwrap();
-        let zip = make_zip(&[("ebms-windows-x64/ebms-app.exe", b"new app")]);
-        install(&zip, dir, "ebms-app.exe").unwrap();
+        install(b"MZ new app", &exe).unwrap();
         assert!(dir.join("ebms-app.exe.old").exists());
         cleanup(dir);
         assert!(!dir.join("ebms-app.exe.old").exists());
@@ -543,16 +483,5 @@ mod tests {
         cleanup(dir);
         assert!(!dir.join("ebms-app.exe.old").exists());
         assert!(dir.join("other.old").exists());
-    }
-
-    #[test]
-    fn install_without_required_file_changes_nothing() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        std::fs::write(dir.join("ebms.exe"), b"old cli").unwrap();
-        let zip = make_zip(&[("ebms-windows-x64/ebms.exe", b"new cli")]);
-        assert!(install(&zip, dir, "ebms-app.exe").is_err());
-        assert_eq!(std::fs::read(dir.join("ebms.exe")).unwrap(), b"old cli");
-        assert!(!dir.join(STAGING).exists());
     }
 }

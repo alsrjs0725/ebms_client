@@ -7,10 +7,12 @@
 //! 앱 데이터는 실행 파일 옆 `data` 폴더에 둔다([`AppDir::default_root`]).
 //! 설정 창에서 F12를 누르면 숨은 개발자 도구 창이 열린다([`devtools`]).
 //! 로그는 콘솔과 앱 데이터 폴더의 `logs/`에 함께 남긴다([`logging`]).
+//! 라이선스 고지는 exe 안에 넣어 두고 설정 창에서 연다([`licenses`]).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
 mod devtools;
+mod licenses;
 mod logging;
 mod mount;
 mod notices;
@@ -73,6 +75,7 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             log_dir,
         })
         .manage(update::Update::default())
+        .register_uri_scheme_protocol(licenses::SCHEME, licenses::protocol)
         .invoke_handler(tauri::generate_handler![
             commands::server_info,
             commands::add_server,
@@ -109,6 +112,7 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             devtools::open_devtools,
             devtools::devtools_page,
             devtools::devtools_clear,
+            licenses::open_licenses,
             notices::pending_notices,
             notices::ack_notices,
             update::update_info,

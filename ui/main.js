@@ -701,6 +701,7 @@ async function showLogPath() {
 }
 
 $("open-logs").addEventListener("click", () => run($("open-logs"), () => invoke("open_log_dir")));
+$("open-licenses").addEventListener("click", () => run($("open-licenses"), () => invoke("open_licenses")));
 
 refresh().catch((e) => showMessage(String(e)));
 showLogPath().catch(() => {});
