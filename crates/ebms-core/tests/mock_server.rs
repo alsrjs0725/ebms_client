@@ -1671,10 +1671,9 @@ fn other_players_ignore_qwilight_preview_rule() {
     assert_eq!(env.state.counters.play.load(Ordering::SeqCst), 1);
 }
 
-/// 사용자가 고른 난이도표: 표는 클라이언트가 직접(세션키 없이) 읽고, 서버에는 해시만 보낸다.
-/// 곡 받기는 구동기용 티켓 1개를 남기고, 받은 곡은 "항상 보관"한다.
+/// 사용자 지정 난이도표: 표는 클라이언트가 직접(세션키 없이) 읽고, 서버에는 해시만 보낸다. 곡 자체는 받지 않는다.
 #[test]
-fn user_table_downloads_matched_songs_and_pins_them() {
+fn user_table_matches_hashes_without_downloading_songs() {
     let rt = runtime();
     let (state, fixture) = server_state();
     state.server().sessions.clear();
@@ -1707,58 +1706,12 @@ fn user_table_downloads_matched_songs_and_pins_them() {
     );
     assert_eq!(server.user_tables().unwrap(), vec![table.clone()]);
 
-    // 티켓이 남길 1개뿐이면 받지 않고 기다린다.
-    state.server().tickets = 1;
-    let waiting = {
-        let server = server.clone();
-        rt.spawn(async move { server.download_tables().await })
-    };
-    rt.block_on(async {
-        for _ in 0..100 {
-            if server.table_download().waiting_until.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    });
-    assert!(server.table_download().running);
-    assert!(server.table_download().waiting_until.is_some());
+    // 곡 zip은 받지 않는다(사전 청크·차트만 동기화로 받음).
+    rt.block_on(server.sync_if_filtered());
     assert_eq!(state.counters.play.load(Ordering::SeqCst), 0);
-    server.stop_table_download();
-    rt.block_on(waiting).unwrap().unwrap();
-    assert!(!server.table_download().running);
-
-    // 티켓이 있으면 받는다.
-    state.server().tickets = 5;
-    rt.block_on(server.download_tables()).unwrap();
-    let st = server.table_download();
-    assert_eq!((st.total, st.done, st.failed), (1, 1, 0));
-    assert_eq!(state.counters.play.load(Ordering::SeqCst), 1);
-    let usage = server.usage().unwrap();
-    assert!(usage.cache_bytes > 0);
-
-    // 고정된 곡은 캐시를 비워도 남는다. 표를 빼면 고정이 풀린다.
-    assert_eq!(rt.block_on(server.clear_cache()).unwrap(), 0);
-    let bgm = format!("S/{SONG}/bgm01.wav");
-    assert_eq!(
-        read_all(hub.drive().as_ref(), &bgm).unwrap(),
-        fixture.files[1].1
-    );
-    assert_eq!(
-        state.counters.play.load(Ordering::SeqCst),
-        1,
-        "no second download"
-    );
-    // 이미 받은 곡은 다시 받지 않는다.
-    rt.block_on(server.download_tables()).unwrap();
-    assert_eq!(server.table_download().total, 0);
 
     rt.block_on(server.remove_user_table(&table.url)).unwrap();
     assert!(server.user_tables().unwrap().is_empty());
-    assert_eq!(
-        rt.block_on(server.clear_cache()).unwrap(),
-        usage.cache_bytes
-    );
 }
 
 #[test]
@@ -1775,6 +1728,9 @@ fn selected_difficulty_tables_sync_only_matching_chart_chunks() {
             .chart_chunks
             .insert(2, chart_chunk(&[(&format!("{}.bms", sha(user)), user)]));
         server.song_chunks.insert(7, 2);
+        server
+            .pre_chunks
+            .insert(2, pre_chunk(7, &[("banner.png", b"user")]));
         server.tables = json!({
             "tables": [{"id": 1, "name": "Insane", "symbol": "★"}, {"id": 2, "name": "Normal", "symbol": "☆"}],
             "chunks": {"0": [1], "1": [2]},
@@ -1782,6 +1738,7 @@ fn selected_difficulty_tables_sync_only_matching_chart_chunks() {
         });
     }
     let index = &env.client.index;
+    let pre2 = env.state.server().pre_chunks[&2].len() as u64;
     let p = env.rt.block_on(env.client.pending_download()).unwrap();
     let size = |id: u32| env.state.server().chart_chunks[&id].len() as u64;
     assert!(p.charts_by_pre);
@@ -1803,8 +1760,11 @@ fn selected_difficulty_tables_sync_only_matching_chart_chunks() {
         .unwrap();
     let p = env.rt.block_on(env.client.pending_download()).unwrap();
     assert_eq!(p.chart_for(Some(&[2])), (size(2), 1));
+    assert_eq!(p.pre_for(Some(&[2])), (pre2, 1), "user table pre chunk counted");
     let report = env.rt.block_on(env.client.sync()).unwrap();
     assert_eq!(report.chart_chunks_updated, vec![2]);
+    // 사용자 지정 표의 곡도 서버 표처럼 사전 청크를 받는다.
+    assert_eq!(report.pre_chunks_updated, vec![2]);
 
     // 표를 바꾸면 빠진 차트 청크는 로컬에서도 뺀다.
     index.set_pre_tables(Some(&[1])).unwrap();

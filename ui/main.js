@@ -20,9 +20,9 @@ let loggingIn = false;
 let preSaving = false;
 /** 개인 채보 탭이 열려 있음 */
 let personalOpen = false;
-/** 난이도표 탭이 열려 있으면 곡 받기 진행 상태를 다시 읽는 타이머 */
-let tableTimer = null;
 const SEARCH_DELAY_MS = 60;
+/** 사용자 지정 난이도표 수 */
+let userTableCount = 0;
 /** 미리 받기 범위에서 쓰는 받을 용량(`pending_download`). 계산 중이면 "loading", 세지 못했으면 null */
 let prePending = null;
 /** 서버 카드에 보여 줄 받을 용량 { key, at, value } */
@@ -326,13 +326,10 @@ function showTab(name) {
     localStorage.setItem("ebms.tab", name);
   } catch {}
   // 탭에 들어올 때만 읽는 것들
-  clearInterval(tableTimer);
-  tableTimer = null;
   personalOpen = name === "personal" && !!current;
   if (name === "tables" && loggedIn()) {
     loadPre().catch((e) => showMessage(String(e)));
     refreshTables().catch((e) => showMessage(String(e)));
-    tableTimer = setInterval(() => refreshTables().catch(() => {}), 2000);
   }
   if (personalOpen) refreshPersonal().catch((e) => showMessage(String(e)));
   window.scrollTo(0, 0);
@@ -346,11 +343,11 @@ for (const b of document.querySelectorAll("[data-goto]")) {
 }
 
 /** 고른 난이도표(null이면 전곡)로 동기화하면 받을 { chart, pre, total } 바이트. 클라이언트의 sync_charts·sync_pre와 같은 기준.
- * 차트 청크는 서버가 사전 청크와 같은 번호로 묶었을 때(charts_by_pre)만 표에 따라 줄고, 사용자가 고른 표의 곡 청크(user)는 늘 받는다. */
+ * 차트 청크는 서버가 사전 청크와 같은 번호로 묶었을 때(charts_by_pre)만 표에 따라 줄고, 사용자 지정 표의 곡 청크(user)는 표를 골랐으면 늘 받는다. */
 function pendingBytes(p, selected) {
   const pick = selected ? new Set(selected) : null;
   const pre = p.pre
-    .filter((c) => !pick || c.tables.some((t) => pick.has(t)))
+    .filter((c) => !pick || c.user || c.tables.some((t) => pick.has(t)))
     .reduce((sum, c) => sum + c.size, 0);
   const chart =
     pick && p.charts_by_pre
@@ -411,7 +408,7 @@ async function loadPre() {
   updatePreForm();
 }
 
-/** 곡 통째로 받기 표가 바뀌면 받을 차트 청크(user)가 바뀌므로 받을 용량을 다시 센다. 고르던 체크는 그대로 둔다. */
+/** 사용자 지정 표가 바뀌면 받을 청크(user)가 바뀌므로 받을 용량을 다시 센다. 고르던 체크는 그대로 둔다. */
 function refreshPending() {
   pendingCache = null;
   refresh().catch(() => {});
@@ -435,7 +432,8 @@ function updatePreForm() {
     b.disabled = !byTable;
   });
   const checked = boxes.filter((b) => b.checked).map((b) => Number(b.value));
-  $("pre-save").disabled = byTable && !checked.length;
+  // 사용자 지정 표만 있어도 그 표의 곡만 받을 수 있다.
+  $("pre-save").disabled = byTable && !checked.length && !userTableCount;
   // 계산 중이면 그대로 두고, 세지 못했으면 숨긴다.
   const pending = $("pre-pending");
   if (prePending === "loading") return;
@@ -467,20 +465,6 @@ $("pre-form").addEventListener("submit", (ev) => {
     });
 });
 
-function tableProgressText(d) {
-  const parts = [];
-  if (d.running) parts.push(`받는 중 ${d.done} / ${d.total}곡`);
-  else if (d.total || d.done) parts.push(`마지막 받기: ${d.done} / ${d.total}곡`);
-  if (d.waiting_until) {
-    const left = Math.max(0, d.waiting_until - Math.floor(Date.now() / 1000));
-    parts.push(`티켓 대기 ${durationText(left)}`);
-  }
-  if (d.failed) parts.push(`실패 ${d.failed}곡`);
-  if (d.not_synced) parts.push(`동기화 전이라 건너뜀 ${d.not_synced}곡`);
-  if (d.last_error) parts.push(`마지막 오류: ${d.last_error}`);
-  return parts.join(" · ");
-}
-
 async function refreshTables() {
   const v = await invoke("user_tables");
   const rows = v.tables.map((t) => {
@@ -489,7 +473,7 @@ async function refreshTables() {
     name.textContent = `${t.symbol} ${t.name}`;
     name.title = t.url;
     const songs = document.createElement("td");
-    songs.textContent = `${t.songs.length}곡 · ${bytes(t.bytes)} (차트 ${t.matched_charts}/${t.charts})`;
+    songs.textContent = `${t.songs.length}곡 (차트 ${t.matched_charts}/${t.charts})`;
     const td = document.createElement("td");
     const remove = document.createElement("button");
     remove.className = "danger";
@@ -508,24 +492,8 @@ async function refreshTables() {
   $("table-rows").replaceChildren(...rows);
   $("table-empty").hidden = v.tables.length > 0;
 
-  // 겹치는 곡은 한 번만 센다. 곡 크기는 표마다 합만 있으므로 겹침이 있으면 "최대"로 보여준다.
-  const ids = new Set(v.tables.flatMap((t) => t.songs));
-  const sum = v.tables.reduce((a, t) => a + t.bytes, 0);
-  const total = $("table-total");
-  total.hidden = !v.tables.length;
-  const overlap = ids.size < v.tables.reduce((a, t) => a + t.songs.length, 0);
-  total.textContent = `모두 ${ids.size}곡, ${overlap ? "최대 " : ""}${bytes(sum)}`;
-  if (sum > v.cache_limit) {
-    total.textContent += ` · 캐시 용량(${bytes(v.cache_limit)})보다 큽니다. 다른 곡은 캐시에 거의 남지 않습니다.`;
-  }
-
-  const d = v.download;
-  const progress = $("table-progress");
-  progress.textContent = tableProgressText(d);
-  progress.hidden = !progress.textContent;
-  $("table-start").hidden = d.running;
-  $("table-start").disabled = !v.tables.length;
-  $("table-stop").hidden = !d.running;
+  userTableCount = v.tables.length;
+  updatePreForm();
 }
 
 $("table-form").addEventListener("submit", (e) => {
@@ -541,23 +509,12 @@ $("table-form").addEventListener("submit", (e) => {
   });
 });
 
-$("table-start").addEventListener("click", () =>
-  run($("table-start"), async () => {
-    await invoke("start_table_download");
-    await refreshTables();
-  }),
-);
-$("table-stop").addEventListener("click", () =>
-  run($("table-stop"), async () => {
-    await invoke("stop_table_download");
-    await refreshTables();
-  }),
-);
 $("table-refresh").addEventListener("click", () =>
   run($("table-refresh"), async () => {
     const errors = await invoke("refresh_user_tables");
     showMessage(errors.length ? `읽지 못한 표: ${errors.join("; ")}` : "난이도표를 다시 읽었습니다.", errors.length ? "error" : "info");
     await refreshTables();
+    refreshPending();
   }),
 );
 

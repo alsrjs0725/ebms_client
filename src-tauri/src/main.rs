@@ -94,8 +94,6 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             commands::add_user_table,
             commands::remove_user_table,
             commands::refresh_user_tables,
-            commands::start_table_download,
-            commands::stop_table_download,
             commands::personal_charts,
             commands::search_songs,
             commands::add_personal_charts,

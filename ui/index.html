@@ -64,7 +64,7 @@
       </div>
     </section>
 
-    <!-- ② 난이도표: 사전 다운로드 범위와 난이도표 곡 받기 -->
+    <!-- ② 난이도표: 사전 다운로드 범위와 사용자 지정 난이도표 -->
     <section id="tab-tables" class="panel" hidden>
       <p class="need-login muted" hidden>로그인한 뒤 쓸 수 있습니다.</p>
       <div class="need-login-body">
@@ -81,8 +81,8 @@
           </div>
         </form>
 
-        <h2>곡 통째로 받기</h2>
-        <p class="muted">난이도표 주소를 넣으면 이 PC가 표를 읽고, 서버에는 차트 해시만 보내 서버에 있는 곡을 찾습니다. 받은 곡은 캐시 용량과 상관없이 "항상 보관"합니다. 곡마다 티켓 1개를 쓰고, 구동기용으로 1개는 남겨 둡니다.</p>
+        <h2>사용자 지정 난이도표</h2>
+        <p class="muted">서버에 없는 난이도표도 주소를 넣으면 이 PC가 표를 읽고, 서버에는 차트 해시만 보내 서버에 있는 곡을 찾습니다. 찾은 곡은 위에서 고른 표의 곡처럼 사전 파일과 차트를 받아 플레이할 수 있게 합니다. 미리 받기 범위가 "고른 난이도표의 곡만"일 때 쓰입니다(전곡이면 이미 모두 받습니다).</p>
         <form id="table-form" class="add">
           <input id="table-url" type="url" placeholder="난이도표 주소 (https://…)" required>
           <button type="submit">추가</button>
@@ -92,11 +92,7 @@
           <tbody id="table-rows"></tbody>
         </table>
         <p id="table-empty" class="muted" hidden>아직 추가한 난이도표가 없습니다.</p>
-        <p id="table-total" class="pending" hidden></p>
-        <p id="table-progress" class="muted" hidden></p>
         <div class="actions">
-          <button id="table-start">곡 받기 시작</button>
-          <button id="table-stop" class="secondary" hidden>멈추기</button>
           <button id="table-refresh" class="secondary">표 다시 읽기</button>
         </div>
       </div>
