@@ -673,7 +673,9 @@ fn open_server(
     opts.session = SessionStore::new(&entry.url, &dir.server_dir(entry), use_keyring).load()?;
     let client = Client::open(&opts)?;
     // 예전 "곡 통째로 받기"가 걸어 둔 "항상 보관"을 푼다. 사용자 지정 표는 이제 사전 청크·차트만 받는다.
-    client.index.cache_pin_only(&std::collections::BTreeSet::new())?;
+    client
+        .index
+        .cache_pin_only(&std::collections::BTreeSet::new())?;
     client.fetcher.set_pixeldrain_enabled(pixeldrain);
     client.fetcher.access_log().attach(open_log.clone());
     let fs = Arc::new(client.fs(rt.clone())?);

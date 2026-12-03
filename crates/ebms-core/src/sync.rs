@@ -302,7 +302,9 @@ impl PendingDownload {
     pub fn pre_for(&self, selected: Option<&[u32]>) -> (u64, u32) {
         self.pre
             .iter()
-            .filter(|c| selected.is_none_or(|sel| c.user || c.tables.iter().any(|t| sel.contains(t))))
+            .filter(|c| {
+                selected.is_none_or(|sel| c.user || c.tables.iter().any(|t| sel.contains(t)))
+            })
             .fold((0, 0), |(bytes, n), c| (bytes + c.size, n + 1))
     }
 }

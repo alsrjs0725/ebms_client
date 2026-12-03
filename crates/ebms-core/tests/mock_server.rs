@@ -1760,7 +1760,11 @@ fn selected_difficulty_tables_sync_only_matching_chart_chunks() {
         .unwrap();
     let p = env.rt.block_on(env.client.pending_download()).unwrap();
     assert_eq!(p.chart_for(Some(&[2])), (size(2), 1));
-    assert_eq!(p.pre_for(Some(&[2])), (pre2, 1), "user table pre chunk counted");
+    assert_eq!(
+        p.pre_for(Some(&[2])),
+        (pre2, 1),
+        "user table pre chunk counted"
+    );
     let report = env.rt.block_on(env.client.sync()).unwrap();
     assert_eq!(report.chart_chunks_updated, vec![2]);
     // 사용자 지정 표의 곡도 서버 표처럼 사전 청크를 받는다.
