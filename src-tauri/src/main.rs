@@ -1,7 +1,8 @@
 //! 앱과 설정 창.
 //!
-//! 설정 창이 떠 있는 동안만 돈다. 등록된 서버를 모두 동기화하고 가상 드라이브를 띄우며,
-//! 설정 창을 닫으면(X) 가상 드라이브를 내리고 프로세스까지 끝난다. 상주·트레이·자동 시작은 없다.
+//! 켜지면 등록된 서버를 동기화하고 가상 드라이브를 띄운다. 설정 창을 닫으면(X) 창만 숨고
+//! 트레이에 남아 가상 드라이브도 계속 연결된다. 트레이 메뉴의 "종료"로만 끝나며, 그때 드라이브를 내린다.
+//! 자동 시작은 없다.
 //! 켜질 때 서버 공지 중 확인하지 않은 것이 있으면 공지 창을 띄운다([`notices`]).
 //! 이미 떠 있을 때 다시 실행하면 떠 있는 설정 창을 앞으로 가져온다.
 //! 앱 데이터는 실행 파일 옆 `data` 폴더에 둔다([`AppDir::default_root`]).
@@ -23,6 +24,8 @@ use std::sync::Arc;
 
 use ebms_core::config::AppDir;
 use ebms_core::hub::Hub;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 const SETTINGS: &str = "settings";
@@ -127,20 +130,22 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
             let hub = hub.clone();
             tauri::async_runtime::spawn(async move { hub.sync().await });
             build_settings(app.handle())?;
+            build_tray(app.handle())?;
             notices::check_on_start(app.handle(), state.hub.clone());
             update::check_on_start(app.handle());
             Ok(())
         })
-        // 설정 창을 닫으면 앱을 끝낸다. 가상 드라이브는 아래 `RunEvent::Exit`에서 내린다.
-        .on_window_event(|window, event| {
-            if !matches!(event, WindowEvent::Destroyed) {
-                return;
+        // 설정 창을 닫으면 숨기기만 한다(트레이에 남음). 종료는 트레이 메뉴에서 하고,
+        // 가상 드라이브는 아래 `RunEvent::Exit`에서 내린다.
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } if window.label() == SETTINGS => {
+                api.prevent_close();
+                let _ = window.hide();
             }
-            match window.label() {
-                SETTINGS => window.app_handle().exit(0),
-                devtools::WINDOW => devtools::on_closed(window.app_handle()),
-                _ => {}
+            WindowEvent::Destroyed if window.label() == devtools::WINDOW => {
+                devtools::on_closed(window.app_handle())
             }
+            _ => {}
         })
         .build(tauri::generate_context!())?;
 
@@ -155,6 +160,7 @@ fn run(root: Option<PathBuf>, log_dir: Option<PathBuf>) -> Result<(), Box<dyn st
 /// 설정 창을 연다. 이미 열려 있으면 앞으로 가져온다.
 pub fn open_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(SETTINGS) {
+        let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
         return;
@@ -166,9 +172,50 @@ pub fn open_settings(app: &AppHandle) {
 
 fn build_settings(app: &AppHandle) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, SETTINGS, WebviewUrl::App("index.html".into()))
-        .title("EBMS 설정")
+        .title("EBMS")
         .inner_size(560.0, 720.0)
         .min_inner_size(420.0, 480.0)
         .build()
         .map(|_| ())
+}
+
+/// 트레이 아이콘. 왼쪽 클릭은 창 열기, 메뉴는 열기·지금 동기화·종료.
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "열기", true, None::<&str>)?;
+    let sync = MenuItem::with_id(app, "sync", "지금 동기화", true, None::<&str>)?;
+    let quit = MenuItem::with_id(
+        app,
+        "quit",
+        "종료 (가상 드라이브도 내림)",
+        true,
+        None::<&str>,
+    )?;
+    let menu = Menu::with_items(app, &[&open, &sync, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("ebms")
+        .tooltip("EBMS")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => open_settings(app),
+            "sync" => {
+                let hub = app.state::<AppState>().hub.clone();
+                tauri::async_runtime::spawn(async move { hub.sync().await });
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                open_settings(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app).map(|_| ())
 }
