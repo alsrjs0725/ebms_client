@@ -112,6 +112,10 @@ function setChip(el, text, kind) {
 let current = null;
 let currentDrive = null;
 const loggedIn = () => current?.login === "logged_in";
+/** DB 불러오기 모드: 로그인 없이 동기화·난이도표를 쓴다. */
+const dbMode = () => !!current?.db_path;
+/** 동기화·난이도표를 쓸 수 있음(로그인했거나 DB 모드). */
+const ready = () => loggedIn() || dbMode();
 
 /** 상단 상태 줄. 어느 탭에서나 보인다. */
 function renderStatus() {
@@ -133,7 +137,8 @@ function renderStatus() {
   else if (sy.last_ok_at) setChip($("st-sync"), "동기화 완료", "ok");
   else setChip($("st-sync"), "");
 
-  const t = s?.me?.tickets;
+  const lt = s?.local_tickets;
+  const t = s?.me?.tickets || (lt && { ...lt, next_refill_at: lt.next_refill_in != null ? Math.floor(Date.now() / 1000) + lt.next_refill_in : null });
   if (t) {
     let text = `티켓 ${t.available}/${t.max}`;
     if (t.next_refill_at && t.available < t.max) {
@@ -143,7 +148,7 @@ function renderStatus() {
     setChip($("st-tickets"), text, t.available > 0 ? "" : "warn");
   } else setChip($("st-tickets"), "");
 
-  $("st-sync-now").hidden = !loggedIn();
+  $("st-sync-now").hidden = !ready();
 }
 
 /** 홈 탭: 처음 설정 순서와 서버 카드 */
@@ -152,7 +157,7 @@ function renderHome() {
   const d = currentDrive;
   const done = {
     server: !!s,
-    login: loggedIn(),
+    login: ready(),
     drive: !!d?.mounted,
   };
   const setup = $("setup");
@@ -208,7 +213,7 @@ function renderHome() {
   scope.textContent = s.pre_tables
     ? `미리 받기: 난이도표 ${s.pre_tables.length}개의 곡`
     : "미리 받기: 전곡";
-  scope.hidden = !loggedIn();
+  scope.hidden = !ready();
   if (!scope.hidden) {
     const base = scope.textContent;
     cardPending(s)
@@ -220,6 +225,25 @@ function renderHome() {
 
   $("login").hidden = loggedIn();
   $("login").disabled = loggingIn;
+
+  // 받을 곳: 서버 / DB 파일
+  const src = $("sv-source");
+  if (dbMode()) {
+    const db = s.db;
+    src.textContent = db
+      ? `받을 곳: DB 파일 (${db.path}, ${timeText(db.created_at)}에 만든 DB, ${bytes(db.bytes)}) · 곡은 pixeldrain 먼저, 로그인돼 있으면 서버에서도`
+      : `받을 곳: DB 파일 (${s.db_path}) · 아직 불러오지 않음`;
+  } else {
+    src.textContent = "받을 곳: 서버";
+  }
+  if (dbMode() && s.local_tickets) {
+    const t = s.local_tickets;
+    addRow(dl, "로컬 티켓 (DB 모드)", `${t.available} / ${t.max}${t.next_refill_in != null && t.available < t.max ? ` (다음 티켓 ${durationText(t.next_refill_in)} 후)` : ""}`);
+    dl.hidden = false;
+  }
+  $("db-reload").hidden = !dbMode();
+  $("use-server").hidden = !dbMode();
+  $("use-db").textContent = dbMode() ? "다른 DB 폴더 고르기" : "DB 파일로 바꾸기";
 }
 
 /** 설정 탭 중 서버에 딸린 부분: 캐시 사용량, 계정·서버 관리 */
@@ -249,8 +273,8 @@ function setLabel(button, text) {
 /** 로그인·서버 유무에 따라 탭 안 내용을 막는다. */
 function renderGates() {
   const tables = $("tab-tables");
-  tables.querySelector(".need-login").hidden = loggedIn();
-  tables.querySelector(".need-login-body").hidden = !loggedIn();
+  tables.querySelector(".need-login").hidden = ready();
+  tables.querySelector(".need-login-body").hidden = !ready();
   const personal = $("tab-personal");
   personal.querySelector(".need-server").hidden = !!current;
   personal.querySelector(".need-server-body").hidden = !current;
@@ -327,7 +351,7 @@ function showTab(name) {
   } catch {}
   // 탭에 들어올 때만 읽는 것들
   personalOpen = name === "personal" && !!current;
-  if (name === "tables" && loggedIn()) {
+  if (name === "tables" && ready()) {
     loadPre().catch((e) => showMessage(String(e)));
     refreshTables().catch((e) => showMessage(String(e)));
   }
@@ -614,7 +638,7 @@ $("personal-add").addEventListener("click", () => {
 
 async function refresh() {
   const [server, drive] = await Promise.all([invoke("server_info"), invoke("drive_info")]);
-  const wasLoggedIn = loggedIn();
+  const wasLoggedIn = ready();
   current = server;
   currentDrive = drive;
   renderStatus();
@@ -626,7 +650,7 @@ async function refresh() {
   await refreshPixeldrain();
   await refreshPlayers();
   // 로그인 직후 난이도표 탭에 있었다면 그 내용을 읽는다.
-  if (!wasLoggedIn && loggedIn() && activeTab === "tables") showTab("tables");
+  if (!wasLoggedIn && ready() && activeTab === "tables") showTab("tables");
 }
 
 async function refreshDrive() {
@@ -667,6 +691,33 @@ $("add-form").addEventListener("submit", (ev) => {
     await refresh();
   });
 });
+
+$("add-db").addEventListener("click", (ev) => {
+  run(ev.currentTarget, async () => {
+    const name = $("add-name").value.trim() || null;
+    const s = await invoke("add_server_db", { name });
+    if (!s) return;
+    $("add-name").value = "";
+    showMessage(`${s.name} DB를 불러왔습니다. 로그인 없이 쓸 수 있습니다.`, "info");
+    await refresh();
+  });
+});
+
+for (const [id, db] of [["use-db", true], ["db-reload", null], ["use-server", false]]) {
+  $(id).addEventListener("click", (ev) => {
+    run(ev.currentTarget, async () => {
+      if (db === null) {
+        await invoke("sync_now");
+        showMessage("DB 폴더를 다시 읽었습니다.", "info");
+      } else {
+        const s = await invoke("set_download_source", { db });
+        if (!s) return;
+        showMessage(db ? "DB 파일에서 받도록 바꿨습니다." : "서버에서 받도록 바꿨습니다. 로그인돼 있어야 합니다.", "info");
+      }
+      await refresh();
+    });
+  });
+}
 
 $("drive-form").addEventListener("submit", (ev) => {
   ev.preventDefault();

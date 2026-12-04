@@ -5,11 +5,12 @@ use tracing::warn;
 
 use crate::api::Api;
 use crate::cache::Cache;
+use crate::dbfile::DbFolder;
 use crate::fetch::Fetcher;
 use crate::fs::EbmsFs;
 use crate::index::Index;
 use crate::paths::Paths;
-use crate::sync::{SyncReport, sync_all};
+use crate::sync::{Source, SyncReport, sync_all, sync_db};
 use crate::{Error, Result};
 
 #[derive(Clone)]
@@ -20,6 +21,8 @@ pub struct Options {
     pub cache_limit: u64,
     /// 이 서버의 세션키
     pub session: Option<String>,
+    /// DB 불러오기 모드면 DB 폴더. 동기화를 서버 대신 이 폴더로 한다([`crate::dbfile`]).
+    pub db_path: Option<PathBuf>,
 }
 
 /// 세션키는 가린다.
@@ -29,6 +32,7 @@ impl std::fmt::Debug for Options {
             .field("server", &self.server)
             .field("data_dir", &self.data_dir)
             .field("cache_limit", &self.cache_limit)
+            .field("db_path", &self.db_path)
             .field(
                 "session",
                 &self.session.as_ref().map(|_| crate::api::REDACTED),
@@ -44,6 +48,7 @@ impl Options {
             data_dir: data_dir.into(),
             cache_limit: crate::config::DEFAULT_CACHE_LIMIT_GB << 30,
             session: None,
+            db_path: None,
         }
     }
 }
@@ -54,6 +59,8 @@ pub struct Client {
     pub paths: Paths,
     pub index: Arc<Index>,
     pub fetcher: Arc<Fetcher>,
+    /// DB 불러오기 모드의 DB 폴더. None이면 서버에서 받는다.
+    db_path: std::sync::RwLock<Option<PathBuf>>,
 }
 
 impl Client {
@@ -79,12 +86,40 @@ impl Client {
             warn!(%e, "cache cleanup failed");
         }
         let fetcher = Arc::new(Fetcher::new(api.clone(), cache, paths.clone()));
-        Ok(Self {
+        let client = Self {
             api,
             paths,
             index,
             fetcher,
-        })
+            db_path: std::sync::RwLock::new(None),
+        };
+        client.set_db_path(opts.db_path.clone());
+        Ok(client)
+    }
+
+    /// DB 불러오기 모드의 DB 폴더.
+    pub fn db_path(&self) -> Option<PathBuf> {
+        self.db_path
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// DB 불러오기 모드를 켜거나(폴더) 끈다(None, 서버에서 받기). 플레이 다운로드는 마지막으로 반영한 DB 사본의
+    /// pixeldrain 링크·티켓 규칙을 쓴다.
+    pub fn set_db_path(&self, path: Option<PathBuf>) {
+        let play = path
+            .as_ref()
+            .and_then(|_| DbFolder::open_copy(&self.paths))
+            .map(|db| crate::fetch::DbPlay::from(&db));
+        self.fetcher
+            .set_db_play(path.is_some().then(|| play.unwrap_or_default()));
+        *self.db_path.write().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    /// 마지막으로 반영한 DB 사본(DB 불러오기 모드에서 동기화한 적이 있으면).
+    pub fn db_copy(&self) -> Option<DbFolder> {
+        DbFolder::open_copy(&self.paths)
     }
 
     /// 동기화한 뒤 서버에서 바뀌거나 사라진 곡의 캐시를 지운다.
@@ -103,7 +138,26 @@ impl Client {
         if let Err(e) = tidied {
             warn!(%e, "chunk cleanup failed");
         }
-        let report = sync_all(&self.api, &self.paths, &self.index).await?;
+        let report = match self.db_path() {
+            Some(path) => {
+                let db = {
+                    let path = path.clone();
+                    Arc::new(
+                        tokio::task::spawn_blocking(move || DbFolder::open(&path))
+                            .await
+                            .map_err(|e| Error::Other(e.to_string()))??,
+                    )
+                };
+                let report = sync_db(&db, &self.paths, &self.index).await?;
+                // 받는 도중 모드가 바뀌었으면 옛 DB의 링크를 다시 넣지 않는다.
+                if self.db_path().as_ref() == Some(&path) {
+                    self.fetcher
+                        .set_db_play(Some(crate::fetch::DbPlay::from(db.as_ref())));
+                }
+                report
+            }
+            None => sync_all(&self.api, &self.paths, &self.index).await?,
+        };
         let cache = self.fetcher.cache().clone();
         tokio::task::spawn_blocking(move || cache.drop_stale_songs())
             .await
@@ -113,7 +167,16 @@ impl Client {
 
     /// 지금 동기화하면 받을 청크 용량.
     pub async fn pending_download(&self) -> Result<crate::sync::PendingDownload> {
-        crate::sync::pending_download(&self.api, &self.paths, &self.index).await
+        match self.db_path() {
+            Some(path) => {
+                let db = Arc::new(DbFolder::open(&path)?);
+                crate::sync::pending_download(Source::Db(&db), &self.paths, &self.index).await
+            }
+            None => {
+                crate::sync::pending_download(Source::Api(&self.api), &self.paths, &self.index)
+                    .await
+            }
+        }
     }
 
     /// 가상 FS. `rt`는 다운로드를 돌릴 tokio 런타임.

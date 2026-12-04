@@ -1852,3 +1852,106 @@ fn changing_tables_during_sync_stops_old_scope_and_next_sync_follows_new() {
     assert_eq!(keys(ebms_core::index::ChunkKind::Chart), vec![1]);
     assert_eq!(keys(ebms_core::index::ChunkKind::Pre), vec![1]);
 }
+
+// ---- DB 불러오기 ----
+
+fn gz(data: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+/// 목 서버의 청크·매니페스트를 서버 `db_export.py`와 같은 모양의 DB 폴더로 쓴다.
+fn write_db_folder(env: &Env, dir: &std::path::Path) {
+    let server = env.state.server();
+    let mut index = json!({
+        "format": 1, "api": ebms_core::API_VERSION, "created_at": 1_764_000_000,
+        "server": {"name": "Offline", "url": env.url},
+        "chart_layout": "legacy",
+        "chart": {}, "pre": {}, "manifest": {},
+        "tables": [{"id": 7, "name": "Table", "symbol": "★"}],
+        "chunks": {"0": [7]},
+        "song_chunks": {"1": 0},
+        "sources": {},
+        "tickets": {"max_tickets": 10, "refill_seconds": 30, "grant_seconds": 1800},
+    });
+    for (kind, chunks) in [("chart", &server.chart_chunks), ("pre", &server.pre_chunks)] {
+        std::fs::create_dir_all(dir.join(kind)).unwrap();
+        for (id, data) in chunks {
+            let name = format!("{kind}/{kind}_{id:05}.zip");
+            std::fs::write(dir.join(&name), data).unwrap();
+            index[kind][id.to_string()] =
+                json!({"sha256": sha(data), "size": data.len(), "file": name});
+        }
+    }
+    std::fs::create_dir_all(dir.join("manifest")).unwrap();
+    for (id, body) in &server.manifests {
+        let name = format!("manifest/manifest_{id:05}.json.gz");
+        let data = gz(body);
+        std::fs::write(dir.join(&name), &data).unwrap();
+        index["manifest"][id.to_string()] =
+            json!({"sha256": sha(body), "size": data.len(), "file": name});
+    }
+    let size = server.songs[&1].len();
+    let rows = json!([[sha(&env.fixture.chart_a), "0".repeat(32), 1, size]]);
+    let body = serde_json::to_vec(&rows).unwrap();
+    std::fs::write(dir.join("charts.x.json.gz"), gz(&body)).unwrap();
+    index["charts"] = json!({"sha256": sha(&body), "size": body.len(), "file": "charts.x.json.gz"});
+    std::fs::write(
+        dir.join("ebms-db.json"),
+        serde_json::to_vec(&index).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn db_folder_syncs_without_server_and_play_falls_back_to_server() {
+    let env = setup_with_pre_chunk();
+    let db_dir = tempfile::tempdir().unwrap();
+    write_db_folder(&env, db_dir.path());
+    env.client.set_db_path(Some(db_dir.path().to_path_buf()));
+
+    let report = env.rt.block_on(env.client.sync()).unwrap();
+    assert_eq!(report.chart_chunks_updated, vec![0]);
+    assert_eq!(report.pre_chunks_updated, vec![0]);
+    let c = &env.state.counters;
+    assert_eq!(
+        c.chart_chunk.load(Ordering::SeqCst),
+        0,
+        "chart chunk came from the DB folder"
+    );
+    assert_eq!(c.manifest.load(Ordering::SeqCst), 0);
+    assert_eq!(c.pre_chunk.load(Ordering::SeqCst), 0);
+
+    let fs = env.client.fs(env.rt.handle().clone()).unwrap();
+    assert_eq!(
+        read_all(&fs, &format!("{SONG}/_7a.bme")).unwrap(),
+        env.fixture.chart_a
+    );
+    assert_eq!(
+        read_all_as(&fs, &format!("{SONG}/banner.png"), &Indexer).unwrap(),
+        env.want("banner.png")
+    );
+
+    // DB 폴더를 지워도 사본으로 난이도표 맞추기·로컬 티켓을 쓴다
+    drop(db_dir);
+    let copy = env.client.db_copy().expect("db copy");
+    let matched = copy.match_table(&[], &[sha(&env.fixture.chart_a)]).unwrap();
+    assert_eq!(matched.songs.len(), 1);
+    assert_eq!(matched.songs[0].id, 1);
+    assert_eq!(copy.pre_tables().unwrap().chunks_for(&[7]), [0].into());
+    let tickets = env.client.fetcher.local_tickets().expect("db mode");
+    assert_eq!((tickets.available, tickets.max), (10, 10));
+
+    // pixeldrain 패키지가 없는 곡은 서버(로그인돼 있음)에서 받는다
+    assert_eq!(
+        read_all(&fs, &format!("{SONG}/bgm01.wav")).unwrap(),
+        env.want("bgm01.wav")
+    );
+    assert_eq!(c.play.load(Ordering::SeqCst), 1);
+    assert_eq!(env.state.server().tickets, 4);
+
+    // 서버에서 받기로 되돌리면 로컬 티켓은 없다
+    env.client.set_db_path(None);
+    assert!(env.client.fetcher.local_tickets().is_none());
+}

@@ -4,7 +4,7 @@
 //! 로컬 데이터는 서버 id별 폴더에 따로 두므로 다시 넣으면 그대로 쓴다.
 //!
 //! ```text
-//! <앱 데이터>/config.toml                      mount_point, extra_players, custom_players, cache_limit_gb, disable_pixeldrain, servers = [{id, url, name}]
+//! <앱 데이터>/config.toml                      mount_point, extra_players, custom_players, cache_limit_gb, disable_pixeldrain, servers = [{id, url, name, db}]
 //! <앱 데이터>/servers/<server_id>/index.sqlite  서버별 로컬 데이터 (paths::Paths)
 //! <앱 데이터>/servers/<server_id>/session       세션키 (키체인을 못 쓸 때만)
 //! <앱 데이터>/servers/<server_id>/.purge        지우다 실패한 폴더 표시 (다음에 다시 지운다)
@@ -59,6 +59,10 @@ pub struct ServerEntry {
     pub url: String,
     /// 표시 이름 (가상 드라이브의 서버 폴더 이름)
     pub name: String,
+    /// "DB 불러오기"로 고른 DB 폴더. 있으면 동기화를 서버 대신 이 폴더로 한다([`crate::dbfile`]).
+    /// 곡 다운로드는 pixeldrain을 먼저 쓰고, 서버는 살아 있고 로그인돼 있을 때만 쓴다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db: Option<PathBuf>,
 }
 
 impl ServerEntry {
@@ -138,7 +142,12 @@ impl Config {
             Some(n) if !n.is_empty() => n.to_string(),
             _ => host.to_string(),
         };
-        Ok(self.server.insert(ServerEntry { id, url, name }))
+        Ok(self.server.insert(ServerEntry {
+            id,
+            url,
+            name,
+            db: None,
+        }))
     }
 }
 
@@ -408,6 +417,7 @@ mod tests {
             id: id.into(),
             url: format!("http://{id}.example"),
             name: id.into(),
+            db: None,
         };
         let (a, b) = (entry("a"), entry("b"));
         for s in [&a, &b] {

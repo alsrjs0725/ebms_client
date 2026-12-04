@@ -10,7 +10,8 @@ use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use tracing::{info, warn};
 
-use crate::api::Api;
+use crate::api::{Api, ChunkSizes, PreTables};
+use crate::dbfile::DbFolder;
 use crate::index::{ChartRow, ChunkKind, Index, PreRow};
 use crate::paths::{Paths, TmpFile};
 use crate::{Error, Result};
@@ -42,11 +43,94 @@ impl SyncReport {
     }
 }
 
+/// 동기화할 곳: 서버 API, 또는 서버가 내보낸 DB 폴더([`crate::dbfile`]). 청크는 어느 쪽이든 같은 바이트다.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Api(&'a Api),
+    Db(&'a std::sync::Arc<DbFolder>),
+}
+
+impl Source<'_> {
+    async fn chart_hash(self) -> Result<std::collections::BTreeMap<u32, String>> {
+        match self {
+            Source::Api(api) => api.chart_hash().await,
+            Source::Db(db) => db.chart_hash(),
+        }
+    }
+
+    async fn pre_hash(self) -> Result<std::collections::BTreeMap<u32, String>> {
+        match self {
+            Source::Api(api) => api.pre_hash().await,
+            Source::Db(db) => db.pre_hash(),
+        }
+    }
+
+    async fn manifest_hash(self) -> Result<std::collections::BTreeMap<u32, String>> {
+        match self {
+            Source::Api(api) => api.manifest_hash().await,
+            Source::Db(db) => db.manifest_hash(),
+        }
+    }
+
+    async fn manifest(self, id: u32) -> Result<(String, Vec<crate::manifest::SongManifest>)> {
+        match self {
+            Source::Api(api) => api.manifest(id).await,
+            Source::Db(db) => {
+                let db = db.clone();
+                tokio::task::spawn_blocking(move || db.manifest(id))
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))?
+            }
+        }
+    }
+
+    async fn pre_tables(self) -> Result<PreTables> {
+        match self {
+            Source::Api(api) => api.pre_tables().await,
+            Source::Db(db) => db.pre_tables(),
+        }
+    }
+
+    async fn song_chunks(self, songs: &[u32]) -> Result<std::collections::BTreeMap<u32, u32>> {
+        match self {
+            Source::Api(api) => api.song_chunks(songs).await,
+            Source::Db(db) => db.song_chunks(songs),
+        }
+    }
+
+    async fn chunk_sizes(self) -> Result<ChunkSizes> {
+        match self {
+            Source::Api(api) => api.chunk_sizes().await,
+            Source::Db(db) => db.chunk_sizes(),
+        }
+    }
+}
+
 pub async fn sync_all(api: &Api, paths: &Paths, index: &Index) -> Result<SyncReport> {
     let version = api.version().await?;
     if version.api != crate::API_VERSION {
         return Err(Error::ApiVersion(version.api));
     }
+    sync_from(Source::Api(api), paths, index).await
+}
+
+/// DB 폴더로 동기화한다. 끝나면 목차·차트 목록 사본을 서버 데이터 폴더에 둔다.
+pub async fn sync_db(
+    db: &std::sync::Arc<DbFolder>,
+    paths: &Paths,
+    index: &Index,
+) -> Result<SyncReport> {
+    let report = sync_from(Source::Db(db), paths, index).await?;
+    if !report.interrupted {
+        let (db, paths) = (db.clone(), paths.clone());
+        tokio::task::spawn_blocking(move || db.save_copy(&paths))
+            .await
+            .map_err(|e| Error::Other(e.to_string()))??;
+    }
+    Ok(report)
+}
+
+async fn sync_from(api: Source<'_>, paths: &Paths, index: &Index) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     // 범위를 읽기 전에 세대를 잡는다. 읽은 뒤 바뀌면 아래에서 멈춘다.
     let plan = Plan {
@@ -100,7 +184,7 @@ struct WantedChunks {
 
 /// 고른 난이도표로 받을 청크를 정한다. 사용자 지정 표(표 주소로 추가)의 곡이 든 청크도 서버 표처럼 더한다.
 /// 차트 청크는 사전 청크와 같은 번호다.
-async fn wanted_chunks(api: &Api, index: &Index) -> Result<Option<WantedChunks>> {
+async fn wanted_chunks(api: Source<'_>, index: &Index) -> Result<Option<WantedChunks>> {
     let Some(selected) = index.pre_tables()? else {
         return Ok(None);
     };
@@ -117,7 +201,7 @@ async fn wanted_chunks(api: &Api, index: &Index) -> Result<Option<WantedChunks>>
 }
 
 /// 사용자 지정 표의 곡이 든 사전 청크(= 차트 청크) 번호.
-async fn user_table_chunks(api: &Api, index: &Index) -> Result<BTreeSet<u32>> {
+async fn user_table_chunks(api: Source<'_>, index: &Index) -> Result<BTreeSet<u32>> {
     let songs: BTreeSet<u32> = index
         .user_tables()?
         .into_iter()
@@ -131,7 +215,7 @@ async fn user_table_chunks(api: &Api, index: &Index) -> Result<BTreeSet<u32>> {
 }
 
 async fn sync_charts(
-    api: &Api,
+    api: Source<'_>,
     paths: &Paths,
     index: &Index,
     wanted: Option<&BTreeSet<u32>>,
@@ -195,7 +279,7 @@ async fn sync_charts(
 }
 
 async fn sync_pre(
-    api: &Api,
+    api: Source<'_>,
     paths: &Paths,
     index: &Index,
     wanted: Option<&BTreeSet<u32>>,
@@ -310,7 +394,11 @@ impl PendingDownload {
 }
 
 /// 지금 동기화하면 받을 청크 용량을 센다. 로컬에 같은 해시의 파일이 있는 청크는 뺀다.
-pub async fn pending_download(api: &Api, paths: &Paths, index: &Index) -> Result<PendingDownload> {
+pub async fn pending_download(
+    api: Source<'_>,
+    paths: &Paths,
+    index: &Index,
+) -> Result<PendingDownload> {
     let sizes = api.chunk_sizes().await?;
     let mut out = PendingDownload::default();
     if sizes.asset.is_empty() {
@@ -416,17 +504,25 @@ enum Remote {
 }
 
 impl Remote {
-    async fn hashes(self, api: &Api) -> Result<std::collections::BTreeMap<u32, String>> {
+    async fn hashes(self, api: Source<'_>) -> Result<std::collections::BTreeMap<u32, String>> {
         match self {
             Remote::Chart => api.chart_hash().await,
             Remote::Pre => api.pre_hash().await,
         }
     }
 
-    async fn download(self, api: &Api, id: u32, dest: &Path) -> Result<String> {
-        match self {
-            Remote::Chart => api.download_chart_chunk(id, dest).await,
-            Remote::Pre => api.download_pre_chunk(id, dest).await,
+    async fn download(self, api: Source<'_>, id: u32, dest: &Path) -> Result<String> {
+        match (api, self) {
+            (Source::Api(api), Remote::Chart) => api.download_chart_chunk(id, dest).await,
+            (Source::Api(api), Remote::Pre) => api.download_pre_chunk(id, dest).await,
+            (Source::Db(db), kind) => {
+                let (db, dest) = (db.clone(), dest.to_path_buf());
+                tokio::task::spawn_blocking(move || {
+                    db.copy_chunk(matches!(kind, Remote::Pre), id, &dest)
+                })
+                .await
+                .map_err(|e| Error::Other(e.to_string()))?
+            }
         }
     }
 }
@@ -435,7 +531,7 @@ impl Remote {
 /// 해시 목록을 다시 받아 바뀌었으면 새 해시로 다시 받는다. 끝까지 바뀌면 `None`.
 /// 해시가 그대로인데 어긋나면 진짜 손상이므로 에러.
 async fn download_stable_chunk(
-    api: &Api,
+    api: Source<'_>,
     remote: Remote,
     id: u32,
     mut sha: String,
@@ -467,7 +563,7 @@ const CHUNK_CONCURRENCY: usize = 4;
 /// 청크 하나를 임시 파일로 받아 스캔한다. 여러 개를 동시에 돌리고, 결과의 반영(옮기기·인덱스)은
 /// 부르는 쪽이 하나씩 한다. 서버에서 계속 바뀌어 건너뛰면 `None`.
 async fn fetch_chunk<T: Send + 'static>(
-    api: &Api,
+    api: Source<'_>,
     paths: &Paths,
     remote: Remote,
     id: u32,
@@ -499,7 +595,7 @@ async fn fetch_chunk<T: Send + 'static>(
     )
 }
 
-async fn sync_manifests(api: &Api, index: &Index, report: &mut SyncReport) -> Result<()> {
+async fn sync_manifests(api: Source<'_>, index: &Index, report: &mut SyncReport) -> Result<()> {
     let remote = api.manifest_hash().await?;
     let local = index.chunk_hashes(ChunkKind::Manifest)?;
 
@@ -600,7 +696,8 @@ pub fn scan_pre_chunk(path: &Path, chunk_id: u32, chunk_sha256: &str) -> Result<
 
 /// 앱은 동기화를 `spawn`으로 돌리므로 future가 `Send`여야 한다.
 #[allow(dead_code)]
-fn sync_all_is_send(api: &Api, paths: &Paths, index: &Index) {
+fn sync_all_is_send(api: &Api, db: &std::sync::Arc<DbFolder>, paths: &Paths, index: &Index) {
     fn is_send<T: Send>(_: T) {}
     is_send(sync_all(api, paths, index));
+    is_send(sync_db(db, paths, index));
 }

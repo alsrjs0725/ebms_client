@@ -105,6 +105,34 @@ impl Server {
         &self.client.api
     }
 
+    /// DB 불러오기 모드면 DB 폴더.
+    pub fn db_path(&self) -> Option<std::path::PathBuf> {
+        self.client.db_path()
+    }
+
+    /// DB 불러오기 모드에서 마지막으로 반영한 DB 정보(설정 창). 아직 반영하지 않았으면 None.
+    pub fn db_info(&self) -> Option<crate::dbfile::DbInfo> {
+        self.client.db_path()?;
+        self.client.db_copy().map(|db| db.info())
+    }
+
+    /// 사전 다운로드 범위로 고를 수 있는 서버 난이도표. DB 모드는 마지막으로 반영한 DB의 것.
+    pub async fn difficulty_tables(&self) -> Result<Vec<crate::api::DifficultyTable>> {
+        if self.client.db_path().is_some() {
+            return Ok(self
+                .client
+                .db_copy()
+                .map(|db| db.index.tables)
+                .unwrap_or_default());
+        }
+        Ok(self.api().pre_tables().await?.tables)
+    }
+
+    /// DB 모드의 로컬 티켓. DB 모드가 아니면 None.
+    pub fn local_tickets(&self) -> Option<crate::dbfile::LocalTicketStatus> {
+        self.client.fetcher.local_tickets()
+    }
+
     /// 키체인을 쓰지 못해 세션키가 평문 파일에 있는지. 설정 창에 경고로 보여준다.
     pub fn session_in_file(&self) -> bool {
         crate::session::session_file(&self.client.paths.root).is_file()
@@ -212,7 +240,19 @@ impl Server {
     async fn check_user_table(&self, url: &str) -> Result<UserTable> {
         let http = crate::table::http_client()?;
         let hashes = crate::table::fetch(&http, url).await?;
-        let matched = self.api().match_table(&hashes.md5, &hashes.sha256).await?;
+        let matched = if self.client.db_path().is_some() {
+            // DB 모드는 서버 대신 DB의 차트 목록으로 맞춘다.
+            let db = self
+                .client
+                .db_copy()
+                .ok_or_else(|| Error::Config("load the DB first (sync), then add tables".into()))?;
+            let (md5, sha256) = (hashes.md5.clone(), hashes.sha256.clone());
+            tokio::task::spawn_blocking(move || db.match_table(&md5, &sha256))
+                .await
+                .map_err(|e| Error::Other(e.to_string()))??
+        } else {
+            self.api().match_table(&hashes.md5, &hashes.sha256).await?
+        };
         info!(
             url,
             name = hashes.name,
@@ -579,6 +619,76 @@ impl Hub {
         Ok(server)
     }
 
+    /// "DB 불러오기": 서버가 내보낸 DB 폴더로 연결한다. 서버에 닿지 않아도 된다. 서버 주소·이름은 DB 목차에서 읽고
+    /// (곡 다운로드의 서버 폴백·로그인에 씀), 같은 서버를 "서버에서 받기"로 쓰던 로컬 데이터가 있으면 그대로 쓴다.
+    pub async fn add_db(&self, path: &std::path::Path, name: Option<&str>) -> Result<Arc<Server>> {
+        let db = {
+            let path = path.to_path_buf();
+            tokio::task::spawn_blocking(move || crate::dbfile::DbFolder::open(&path))
+                .await
+                .map_err(|e| Error::Other(e.to_string()))??
+        };
+        let url = match db.index.server.url.as_str() {
+            "" => "http://localhost".to_string(),
+            u => u.to_string(),
+        };
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .or(Some(db.index.server.name.as_str()).filter(|n| !n.is_empty()));
+        let mut config = self.config();
+        let mut entry = config.set_server(&url, name)?.clone();
+        entry.db = Some(db.root().to_path_buf());
+        let server = {
+            let (dir, rt, entry) = (self.dir.clone(), self.rt.clone(), entry.clone());
+            let use_keyring = self.use_keyring;
+            let cache_limit = config.cache_limit();
+            let pixeldrain = config.pixeldrain_enabled();
+            let open_log = self.open_log.clone();
+            tokio::task::spawn_blocking(move || {
+                open_server(
+                    &dir,
+                    use_keyring,
+                    &rt,
+                    &entry,
+                    cache_limit,
+                    pixeldrain,
+                    &open_log,
+                )
+            })
+            .await
+            .map_err(|e| Error::Other(e.to_string()))??
+        };
+        self.update_config(|c| c.server = Some(entry))?;
+        self.insert(server.clone());
+        info!(server = %server.entry.name, path = %path.display(), "server added from DB folder");
+        Ok(server)
+    }
+
+    /// 받을 곳을 바꾼다: DB 폴더(DB 불러오기) 또는 None(서버에서 받기). 바꾼 뒤 동기화한다.
+    pub async fn set_db_path(&self, path: Option<&std::path::Path>) -> Result<()> {
+        let server = self.require()?;
+        let root = match path {
+            Some(p) => {
+                let p = p.to_path_buf();
+                let db = tokio::task::spawn_blocking(move || crate::dbfile::DbFolder::open(&p))
+                    .await
+                    .map_err(|e| Error::Other(e.to_string()))??;
+                Some(db.root().to_path_buf())
+            }
+            None => None,
+        };
+        self.update_config(|c| {
+            if let Some(s) = &mut c.server {
+                s.db = root.clone();
+            }
+        })?;
+        server.client.set_db_path(root.clone());
+        info!(server = %server.entry.name, db = ?root, "download source changed");
+        let _ = server.sync().await;
+        Ok(())
+    }
+
     /// 로그아웃하고 서버를 뺀다. `purge`면 로컬 데이터(인덱스·차트·캐시)도 지운다.
     /// 쓰는 중이라 다 못 지운 파일은 다음에 앱을 열 때 지운다.
     pub async fn remove(&self, purge: bool) -> Result<ServerEntry> {
@@ -646,9 +756,12 @@ impl Hub {
         server.api().me().await.map(Some)
     }
 
-    /// 로그인돼 있으면 동기화한다. 실패는 서버 상태와 로그에 남는다([`Server::sync`]).
+    /// 로그인돼 있거나 DB 불러오기 모드면 동기화한다. 실패는 서버 상태와 로그에 남는다([`Server::sync`]).
     pub async fn sync(&self) {
-        let Some(server) = self.server().filter(|s| !s.api().needs_login()) else {
+        let Some(server) = self
+            .server()
+            .filter(|s| s.db_path().is_some() || !s.api().needs_login())
+        else {
             return;
         };
         let _ = server.sync().await;
@@ -670,6 +783,7 @@ fn open_server(
     }
     let mut opts = Options::new(&entry.url, dir.server_dir(entry));
     opts.cache_limit = cache_limit;
+    opts.db_path = entry.db.clone();
     opts.session = SessionStore::new(&entry.url, &dir.server_dir(entry), use_keyring).load()?;
     let client = Client::open(&opts)?;
     // 예전 "곡 통째로 받기"가 걸어 둔 "항상 보관"을 푼다. 사용자 지정 표는 이제 사전 청크·차트만 받는다.

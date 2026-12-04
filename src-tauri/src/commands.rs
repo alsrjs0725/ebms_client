@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ebms_core::Error;
 use ebms_core::api::{DifficultyTable, Me};
+use ebms_core::dbfile::{DbInfo, LocalTicketStatus};
 use ebms_core::hub::{LinkedChart, LocalUsage, Server, SongHit, SyncStatus};
 use ebms_core::personal::{PERSONAL_EXTS, PersonalChart};
 use ebms_core::sync::PendingDownload;
@@ -54,6 +55,12 @@ pub struct ServerView {
     session_in_file: bool,
     /// 사전 다운로드할 난이도표 id. None이면 전곡
     pre_tables: Option<Vec<u32>>,
+    /// "DB 불러오기" 모드면 DB 폴더. None이면 서버에서 받기
+    db_path: Option<String>,
+    /// DB 모드에서 마지막으로 반영한 DB(만든 시각·크기)
+    db: Option<DbInfo>,
+    /// DB 모드의 로컬 티켓(서버 없이 pixeldrain으로 받을 때 씀)
+    local_tickets: Option<LocalTicketStatus>,
 }
 
 async fn view(server: Arc<Server>) -> ServerView {
@@ -100,6 +107,9 @@ async fn view(server: Arc<Server>) -> ServerView {
             tracing::warn!(%e, "could not read pre download tables");
             None
         }),
+        db_path: server.db_path().map(|p| p.display().to_string()),
+        db: server.db_info(),
+        local_tickets: server.local_tickets(),
     }
 }
 
@@ -123,6 +133,69 @@ pub async fn add_server(
         err(e)
     })?;
     Ok(view(server).await)
+}
+
+/// 폴더 선택 창. 취소하면 None.
+async fn pick_folder(
+    window: &tauri::WebviewWindow,
+    title: &str,
+) -> CmdResult<Option<std::path::PathBuf>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_title(title)
+        .set_parent(window)
+        .pick_folder(move |folder| {
+            let _ = tx.send(folder);
+        });
+    match rx.await.map_err(err)? {
+        Some(folder) => Ok(Some(folder.into_path().map_err(err)?)),
+        None => Ok(None),
+    }
+}
+
+/// "DB 불러오기": DB 폴더를 골라 연결하고 바로 동기화한다. 취소하면 None.
+#[tauri::command]
+pub async fn add_server_db(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    name: Option<String>,
+) -> CmdResult<Option<ServerView>> {
+    let Some(path) = pick_folder(&window, "EBMS DB 폴더 선택 (ebms-db.json이 든 폴더)").await?
+    else {
+        return Ok(None);
+    };
+    let server = state
+        .hub
+        .add_db(&path, name.as_deref())
+        .await
+        .map_err(|e| {
+            tracing::warn!(path = %path.display(), %e, "could not add DB folder");
+            err(e)
+        })?;
+    let _ = server.sync().await;
+    Ok(Some(view(server).await))
+}
+
+/// 받을 곳 바꾸기. `db`면 DB 폴더를 골라 DB 불러오기로(취소하면 그대로), 아니면 서버에서 받기로. 바꾼 뒤 동기화한다.
+#[tauri::command]
+pub async fn set_download_source(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    db: bool,
+) -> CmdResult<Option<ServerView>> {
+    let server = server(&state)?;
+    if db {
+        let Some(path) = pick_folder(&window, "EBMS DB 폴더 선택 (ebms-db.json이 든 폴더)").await?
+        else {
+            return Ok(None);
+        };
+        state.hub.set_db_path(Some(&path)).await.map_err(err)?;
+    } else {
+        state.hub.set_db_path(None).await.map_err(err)?;
+    }
+    Ok(Some(view(server).await))
 }
 
 #[tauri::command]
@@ -186,9 +259,9 @@ pub struct PreTablesView {
 #[tauri::command]
 pub async fn pre_tables(state: State<'_, AppState>) -> CmdResult<PreTablesView> {
     let server = server(&state)?;
-    let tables = server.api().pre_tables().await.map_err(err)?;
+    let tables = server.difficulty_tables().await.map_err(err)?;
     Ok(PreTablesView {
-        tables: tables.tables,
+        tables,
         selected: server.pre_tables().map_err(err)?,
     })
 }
