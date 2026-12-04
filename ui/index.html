@@ -37,11 +37,12 @@
 
       <div id="no-server" hidden>
         <h2>서버 추가</h2>
-        <p class="muted">아직 추가한 서버가 없습니다. 서버 주소를 넣어 주세요.</p>
+        <p class="muted">아직 추가한 서버가 없습니다. 서버에서 받거나, 받아 둔 DB 파일(ebms-db.json이 든 폴더)을 불러오세요.</p>
         <form id="add-form" class="add">
           <input id="add-url" type="url" placeholder="서버 주소 (https://…)" required>
           <input id="add-name" type="text" placeholder="이름 (선택)">
-          <button type="submit">서버 추가</button>
+          <button type="submit">서버에서 다운받기</button>
+          <button type="button" id="add-db" class="secondary">DB 불러오기</button>
         </form>
       </div>
 
@@ -58,8 +59,12 @@
         <p id="sv-session-file" class="warning" hidden>키체인을 쓸 수 없어 세션키를 파일에 저장했습니다. 공용 PC라면 다 쓴 뒤 로그아웃하세요.</p>
         <p id="sv-sync" class="sync muted"></p>
         <p id="sv-pre-scope" class="pre-scope muted"></p>
+        <p id="sv-source" class="muted"></p>
         <div class="actions">
           <button id="login">로그인</button>
+          <button id="db-reload" class="secondary" hidden>DB 폴더 다시 읽기</button>
+          <button id="use-db" class="secondary">DB 파일로 바꾸기</button>
+          <button id="use-server" class="secondary" hidden>서버에서 받기로 바꾸기</button>
         </div>
       </div>
     </section>

@@ -25,8 +25,9 @@ use serde::Serialize;
 use tracing::{info, warn};
 
 use crate::access_log::{AccessLog, AccessStatus};
-use crate::api::{Api, MAX_RETRY_AFTER, PixeldrainMode};
+use crate::api::{Api, MAX_RETRY_AFTER, PixeldrainMode, PixeldrainPackage};
 use crate::cache::Cache;
+use crate::dbfile::{DbFolder, LocalTicketStatus, LocalTickets, TicketRules};
 use crate::fs::Caller;
 use crate::manifest::{FileEntry, FileKind};
 use crate::paths::Paths;
@@ -61,6 +62,27 @@ pub struct Fetcher {
     recent: Mutex<VecDeque<DownloadRecord>>,
     /// 프로그램이 열려고 한 파일 기록(디버그용)
     access_log: AccessLog,
+    /// DB 불러오기 모드면 곡의 pixeldrain 링크와 티켓 규칙. 서버에 묻지 않고 pixeldrain을 먼저 쓴다.
+    db_play: std::sync::RwLock<Option<Arc<DbPlay>>>,
+    /// DB 모드에서 pixeldrain으로 받을 때 쓰는 로컬 티켓
+    local_tickets: Mutex<LocalTickets>,
+}
+
+/// DB 불러오기 모드의 플레이 다운로드 정보([`crate::dbfile`]).
+#[derive(Clone, Debug, Default)]
+pub struct DbPlay {
+    /// 곡 id → pixeldrain 패키지(겹치는 차트가 많은 순)
+    pub sources: HashMap<u32, Vec<PixeldrainPackage>>,
+    pub tickets: TicketRules,
+}
+
+impl From<&DbFolder> for DbPlay {
+    fn from(db: &DbFolder) -> Self {
+        Self {
+            sources: db.sources(),
+            tickets: db.index.tickets,
+        }
+    }
 }
 
 /// 디버그 화면에 남기는 최근 곡 다운로드 수
@@ -124,7 +146,6 @@ impl Fetcher {
         Self {
             api,
             cache,
-            paths,
             locks: Mutex::new(HashMap::new()),
             retry_at: Mutex::new(retry_at),
             last_refused: Mutex::new(None),
@@ -135,7 +156,38 @@ impl Fetcher {
             pixeldrain_enabled: AtomicBool::new(true),
             recent: Mutex::new(VecDeque::new()),
             access_log: AccessLog::default(),
+            db_play: std::sync::RwLock::new(None),
+            local_tickets: Mutex::new(LocalTickets::load(&paths.local_tickets())),
+            paths,
         }
+    }
+
+    /// DB 불러오기 모드를 켜거나(링크·티켓 규칙) 끈다(None).
+    pub fn set_db_play(&self, play: Option<DbPlay>) {
+        *self.db_play.write().unwrap_or_else(|e| e.into_inner()) = play.map(Arc::new);
+    }
+
+    fn db_play(&self) -> Option<Arc<DbPlay>> {
+        self.db_play
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// DB 모드의 로컬 티켓. DB 모드가 아니면 None.
+    pub fn local_tickets(&self) -> Option<LocalTicketStatus> {
+        let play = self.db_play()?;
+        let tickets = self.local_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        Some(tickets.status(&play.tickets, unix_now() as i64))
+    }
+
+    /// 로컬 티켓 1개를 쓴다(같은 곡은 grant 안에서 다시 쓰지 않음).
+    fn charge_local(&self, rules: &TicketRules, song_id: u32) -> Result<()> {
+        let mut tickets = self.local_tickets.lock().unwrap_or_else(|e| e.into_inner());
+        if tickets.charge(rules, song_id, unix_now() as i64)? {
+            tickets.save(&self.paths.local_tickets());
+        }
+        Ok(())
     }
 
     /// 프로그램이 열려고 한 파일 기록(디버그용).
@@ -304,10 +356,17 @@ impl Fetcher {
                 error,
             };
         if self.pixeldrain_due(song.song_id) {
-            match self
-                .try_pixeldrain(song, program, trigger, &mut route)
-                .await
-            {
+            let outcome = match self.db_play() {
+                Some(play) => {
+                    self.try_pixeldrain_db(&play, song, program, trigger, &mut route)
+                        .await
+                }
+                None => {
+                    self.try_pixeldrain(song, program, trigger, &mut route)
+                        .await
+                }
+            };
+            match outcome {
                 PixeldrainOutcome::Done => {
                     self.record(rec(DownloadSource::Pixeldrain, &route, false, None));
                     return Ok(true);
@@ -491,8 +550,51 @@ impl Fetcher {
             info!(song_id = song.song_id, "server chose to send the song");
             return PixeldrainOutcome::Server;
         }
+        self.pixeldrain_packages(pd, song, source.pixeldrain, None, program, trigger)
+            .await
+    }
+
+    /// DB 불러오기 모드: 서버에 묻지 않고 DB의 링크로 pixeldrain에서 먼저 받는다. 티켓은 로컬 티켓을 쓴다.
+    /// pixeldrain을 껐거나, 패키지가 없거나, 할당량이 모자라면 서버에서 받는다(로그인돼 있고 서버가 살아 있을 때).
+    async fn try_pixeldrain_db(
+        &self,
+        play: &DbPlay,
+        song: &SongInfo,
+        program: &str,
+        trigger: &str,
+        route: &mut Option<String>,
+    ) -> PixeldrainOutcome {
+        let packages = play.sources.get(&song.song_id).cloned().unwrap_or_default();
+        let pd = self
+            .pixeldrain
+            .as_ref()
+            .filter(|_| self.pixeldrain_enabled.load(Ordering::SeqCst));
+        let Some(pd) = pd.filter(|_| !packages.is_empty()) else {
+            *route = Some("db: server".into());
+            return PixeldrainOutcome::Server;
+        };
+        if !pd.has_quota(song.zip_size).await {
+            *route = Some("db: server (no quota)".into());
+            return PixeldrainOutcome::Server;
+        }
+        *route = Some("db: pixeldrain".into());
+        self.pixeldrain_packages(pd, song, packages, Some(&play.tickets), program, trigger)
+            .await
+    }
+
+    /// 패키지를 차례로 받아 플레이 파일을 채운다. 처음 받기 직전에 티켓 1개를 쓴다
+    /// (`local`이면 로컬 티켓, 아니면 서버 `POST /api/play/song/{id}/pixeldrain`).
+    async fn pixeldrain_packages(
+        &self,
+        pd: &Pixeldrain,
+        song: &SongInfo,
+        packages: Vec<PixeldrainPackage>,
+        local: Option<&TicketRules>,
+        program: &str,
+        trigger: &str,
+    ) -> PixeldrainOutcome {
         let mut claimed = false;
-        for pkg in source.pixeldrain {
+        for pkg in packages {
             if !pd.has_quota(pkg.size).await {
                 info!(
                     song_id = song.song_id,
@@ -503,7 +605,11 @@ impl Fetcher {
             }
             // 서버에서 받을 때와 같은 티켓 1개. 같은 곡은 grant 안이라 서버로 넘어가도 다시 쓰지 않는다.
             if !claimed {
-                match self.api.claim_pixeldrain(song.song_id).await {
+                let claim = match local {
+                    Some(rules) => self.charge_local(rules, song.song_id),
+                    None => self.api.claim_pixeldrain(song.song_id).await,
+                };
+                match claim {
                     Ok(()) => claimed = true,
                     Err(Error::NoTicket { retry_after }) => {
                         return PixeldrainOutcome::NoTicket(retry_after);
