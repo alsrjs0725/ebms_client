@@ -176,31 +176,31 @@ impl Plan<'_> {
 
 /// 난이도표를 골랐을 때 받을 청크. 고르지 않았으면(전곡) 없다.
 struct WantedChunks {
-    /// 고른 표의 태그가 붙은 사전 청크
+    /// 고른 표의 태그가 붙은 사전 청크와 사용자 지정 표의 곡이 든 사전 청크
     pre: BTreeSet<u32>,
     /// 받을 차트 청크. 서버가 차트 청크를 사전 청크와 같은 번호로 묶지 않았으면(이전 서버) 없고, 그때는 전부 받는다.
     charts: Option<BTreeSet<u32>>,
 }
 
-/// 고른 난이도표로 받을 청크를 정한다. 차트 청크는 고른 표의 사전 청크와 같은 번호에, 사용자가 직접 고른 표의 곡이 든
-/// 번호를 더한다(그 곡도 구동기에 보이므로 차트가 있어야 한다).
+/// 고른 난이도표로 받을 청크를 정한다. 사용자 지정 표(표 주소로 추가)의 곡이 든 청크도 서버 표처럼 더한다.
+/// 차트 청크는 사전 청크와 같은 번호다.
 async fn wanted_chunks(api: Source<'_>, index: &Index) -> Result<Option<WantedChunks>> {
     let Some(selected) = index.pre_tables()? else {
         return Ok(None);
     };
     let tags = api.pre_tables().await?;
-    let pre = tags.chunks_for(&selected);
+    let mut pre = tags.chunks_for(&selected);
     let charts = if tags.charts_by_pre {
-        let mut charts = pre.clone();
-        charts.extend(user_table_chunks(api, index).await?);
-        Some(charts)
+        // 곡 → 청크 번호는 차트 청크를 사전 청크 번호로 묶은 서버에만 있다.
+        pre.extend(user_table_chunks(api, index).await?);
+        Some(pre.clone())
     } else {
         None
     };
     Ok(Some(WantedChunks { pre, charts }))
 }
 
-/// 사용자가 직접 고른 표의 곡이 든 사전 청크(= 차트 청크) 번호.
+/// 사용자 지정 표의 곡이 든 사전 청크(= 차트 청크) 번호.
 async fn user_table_chunks(api: Source<'_>, index: &Index) -> Result<BTreeSet<u32>> {
     let songs: BTreeSet<u32> = index
         .user_tables()?
@@ -357,6 +357,8 @@ pub struct PendingPreChunk {
     pub size: u64,
     /// 이 청크에 곡이 있는 난이도표 id
     pub tables: Vec<u32>,
+    /// 사용자 지정 표의 곡이 있어 표를 골랐으면 늘 받는 청크
+    pub user: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -364,7 +366,7 @@ pub struct PendingChartChunk {
     pub size: u64,
     /// 같은 번호의 사전 청크에 곡이 있는 난이도표 id
     pub tables: Vec<u32>,
-    /// 사용자가 직접 고른 표의 곡이 있어 고른 표와 무관하게 받는 청크
+    /// 사용자 지정 표의 곡이 있어 표를 골랐으면 늘 받는 청크
     pub user: bool,
 }
 
@@ -384,7 +386,9 @@ impl PendingDownload {
     pub fn pre_for(&self, selected: Option<&[u32]>) -> (u64, u32) {
         self.pre
             .iter()
-            .filter(|c| selected.is_none_or(|sel| c.tables.iter().any(|t| sel.contains(t))))
+            .filter(|c| {
+                selected.is_none_or(|sel| c.user || c.tables.iter().any(|t| sel.contains(t)))
+            })
             .fold((0, 0), |(bytes, n), c| (bytes + c.size, n + 1))
     }
 }
@@ -403,9 +407,10 @@ pub async fn pending_download(
     }
     let pre_tables = api.pre_tables().await?;
     let tags = pre_tables.chunks;
+    let mut user = BTreeSet::new();
     if pre_tables.charts_by_pre {
         out.charts_by_pre = true;
-        let user = user_table_chunks(api, index).await?;
+        user = user_table_chunks(api, index).await?;
         count_charts(&sizes.chart, paths, index, &mut out, Some((&tags, &user)))?;
     } else {
         count_charts(&sizes.chart, paths, index, &mut out, None)?;
@@ -418,6 +423,7 @@ pub async fn pending_download(
         out.pre.push(PendingPreChunk {
             size: c.size,
             tables: tags.get(id).cloned().unwrap_or_default(),
+            user: user.contains(id),
         });
     }
     Ok(out)
